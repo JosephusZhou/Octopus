@@ -2457,6 +2457,7 @@ dependencies = [
  "uuid",
  "walkdir",
  "windows-sys 0.59.0",
+ "winreg",
  "xxhash-rust",
  "zip",
 ]

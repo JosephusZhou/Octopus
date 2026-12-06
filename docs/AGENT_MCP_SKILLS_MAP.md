@@ -62,7 +62,31 @@
 
 - `found == true` 仅当 App 或 CLI 二者至少其一存在；config dir 单独存在不算
 - CLI 解析：静态 `bin_paths` + `PATH`（`search_names`）；App 路径排在 CLI 前
+- 静态安装路径中，目录型候选（`.app` 等）直接按原样判断存在；文件型候选统一经
+  `platform::candidate_executable_names`（Windows 按 `PATHEXT` 优先匹配 `.exe`/`.cmd`，
+  无扩展名放在最后兜底）在父目录中查找；配置目录解析仍只按原样判断存在
 - PATH / cache 解析会过滤 `cmux` 等 temp-dir 下的 shim 包装
+- Windows 上 `PATH` 搜索会在进程 PATH 未命中时再读取注册表里的用户 + 系统 PATH
+  （`HKCU\Environment\Path`、`HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment\Path`），
+  由 `platform::parse_registry_path_value` 解析并展开 `%VAR%`（优先进程环境变量，缺失时回退读
+  `HKCU`/`HKLM` `Environment` 键值做 1 层展开，仍未定义或为空值的条目跳过）；
+  注册表读取失败 / 空值 / 无权限时回退为仅进程 PATH，扫描不报错
+- Windows 静态候选（`agents::windows_bin_candidates`，实际由可跨平台测试的
+  `agents::windows_bin_candidates_with_env(spec, env)` 构造）：
+  - 桌面 App 类（`codex` / `claude-desktop` / `opencode` / `antigravity` / `workbuddy` /
+    `trae-cn` / `qoder-cn`）统一查 `%LOCALAPPDATA%\Programs\<产品>`、`%PROGRAMFILES%\<产品>`、
+    `%PROGRAMFILES(X86)%\<产品>`，以及各目录内的 `<产品>.exe`
+  - `pi`：`<agent-dir>\bin\pi.cmd`；agent-dir 默认 `%USERPROFILE%\.pi\agent`，
+    可用 `PI_CODING_AGENT_DIR` / `PI_MANAGED_BIN_DIR` 覆盖
+  - `oh-my-pi`：`%LOCALAPPDATA%\omp\omp.exe`，可用 `PI_INSTALL_DIR` 覆盖
+  - `opencode`：额外查 `%USERPROFILE%\.opencode\bin\opencode.exe`，可用 `OPENCODE_INSTALL_DIR` 覆盖为 `%OPENCODE_INSTALL_DIR%\opencode.exe`
+  - `omo`：`%USERPROFILE%\.local\bin\omo.exe`、`%APPDATA%\npm\omo.cmd`、
+    `%USERPROFILE%\.bun\bin\omo.exe`、`%LOCALAPPDATA%\pnpm\omo.cmd`
+- Windows managed 目录（`platform::windows_managed_bin_dirs_for_home`，只收已存在的目录）：
+  `AppData/Roaming/npm`、`AppData/Local/pnpm`、`AppData/Local/Volta/bin`、`.pi/agent/bin`、
+  `AppData/Local/omp`、`.opencode/bin`、`scoop/shims`、`.cargo/bin`、`AppData/Local/Yarn/bin`，
+  加上 `NVM_HOME` / `NVM_SYMLINK` / `PNPM_HOME` 指向的目录，以及 fnm 的
+  `%APPDATA%\fnm\node-versions\<v>\installation` 与 `%FNM_DIR%\node-versions\<v>\installation`
 - Codex CLI + ChatGPT App **共享** `~/.codex`
 - Claude Desktop config 用 `scan_app_support` 在 `~/Library/Application Support` 扫 `claude_desktop_config.json`
 

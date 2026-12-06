@@ -99,118 +99,104 @@ pub fn display_order(name: &str) -> usize {
 /// 在 `cfg(windows)` 的 sniff 中与 `bin_paths` 合并；其它平台返回空。
 #[cfg(windows)]
 pub fn windows_bin_candidates(spec: &AgentSpec) -> Vec<std::path::PathBuf> {
-    use crate::platform::windows_env_path;
-    let mut out = Vec::new();
-    let push = |out: &mut Vec<std::path::PathBuf>, p: Option<std::path::PathBuf>| {
-        if let Some(p) = p {
-            if !out.iter().any(|x| x == &p) {
-                out.push(p);
+    windows_bin_candidates_with_env(spec, &|var| crate::platform::windows_env_path(var, ""))
+}
+
+#[cfg(any(windows, test))]
+fn push_unique(out: &mut Vec<std::path::PathBuf>, p: Option<std::path::PathBuf>) {
+    if let Some(p) = p {
+        if !out.iter().any(|x| x == &p) {
+            out.push(p);
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn env_join(
+    env: &dyn Fn(&str) -> Option<std::path::PathBuf>,
+    var: &str,
+    relative: &str,
+) -> Option<std::path::PathBuf> {
+    let mut p = env(var)?;
+    for part in relative.split(['/', '\\']) {
+        if !part.is_empty() {
+            p.push(part);
+        }
+    }
+    Some(p)
+}
+
+/// 桌面 App 的三个安装根：`%LOCALAPPDATA%\Programs`、`%PROGRAMFILES%`、`%PROGRAMFILES(X86)%`。
+#[cfg(any(windows, test))]
+fn push_app_candidates(
+    out: &mut Vec<std::path::PathBuf>,
+    env: &dyn Fn(&str) -> Option<std::path::PathBuf>,
+    product: &str,
+    exe: &str,
+) {
+    for (var, base) in [
+        ("LOCALAPPDATA", "Programs"),
+        ("PROGRAMFILES", ""),
+        ("PROGRAMFILES(X86)", ""),
+    ] {
+        push_unique(out, env_join(env, var, &format!("{base}/{product}")));
+        push_unique(out, env_join(env, var, &format!("{base}/{product}/{exe}")));
+    }
+}
+
+/// `windows_bin_candidates` 的纯函数形式：环境变量由调用方注入，便于在非 Windows 上单测。
+#[cfg(any(windows, test))]
+pub fn windows_bin_candidates_with_env(
+    spec: &AgentSpec,
+    env: &dyn Fn(&str) -> Option<std::path::PathBuf>,
+) -> Vec<std::path::PathBuf> {
+    use std::path::PathBuf;
+
+    let mut out: Vec<PathBuf> = Vec::new();
+    match spec.name {
+        "codex" => push_app_candidates(&mut out, env, "Codex", "Codex.exe"),
+        "claude-desktop" => push_app_candidates(&mut out, env, "Claude", "Claude.exe"),
+        "opencode" => {
+            push_app_candidates(&mut out, env, "OpenCode", "OpenCode.exe");
+            // 安装脚本落盘目录：默认 `%USERPROFILE%\.opencode\bin`，可用 OPENCODE_INSTALL_DIR 直接覆盖该目录
+            if let Some(dir) = env("OPENCODE_INSTALL_DIR") {
+                push_unique(&mut out, Some(dir.join("opencode.exe")));
+            }
+            push_unique(
+                &mut out,
+                env_join(env, "USERPROFILE", ".opencode/bin/opencode.exe"),
+            );
+        }
+        "antigravity" => push_app_candidates(&mut out, env, "Antigravity", "Antigravity.exe"),
+        "workbuddy" => push_app_candidates(&mut out, env, "WorkBuddy", "WorkBuddy.exe"),
+        "trae-cn" => push_app_candidates(&mut out, env, "Trae CN", "Trae CN.exe"),
+        "qoder-cn" => push_app_candidates(&mut out, env, "Qoder CN", "Qoder CN.exe"),
+        "pi" => {
+            // 官方 PowerShell 安装器的托管目录 `<agent-dir>\bin\pi.cmd`；
+            // agent-dir 默认 `%USERPROFILE%\.pi\agent`，可用 PI_CODING_AGENT_DIR / PI_MANAGED_BIN_DIR 覆盖
+            if let Some(bin) = env("PI_MANAGED_BIN_DIR") {
+                push_unique(&mut out, Some(bin.join("pi.cmd")));
+            }
+            let agent_dir =
+                env("PI_CODING_AGENT_DIR").or_else(|| env_join(env, "USERPROFILE", ".pi/agent"));
+            if let Some(dir) = agent_dir {
+                push_unique(&mut out, Some(dir.join("bin").join("pi.cmd")));
             }
         }
-    };
-
-    match spec.name {
-        "codex" => {
-            push(&mut out, windows_env_path("LOCALAPPDATA", "Programs/Codex"));
-            push(
-                &mut out,
-                windows_env_path("LOCALAPPDATA", "Programs/Codex/Codex.exe"),
-            );
-            push(&mut out, windows_env_path("PROGRAMFILES", "Codex"));
-            push(
-                &mut out,
-                windows_env_path("PROGRAMFILES", "Codex/Codex.exe"),
-            );
-        }
-        "claude-desktop" => {
-            push(
-                &mut out,
-                windows_env_path("LOCALAPPDATA", "Programs/Claude"),
-            );
-            push(
-                &mut out,
-                windows_env_path("LOCALAPPDATA", "Programs/Claude/Claude.exe"),
-            );
-            push(&mut out, windows_env_path("PROGRAMFILES", "Claude"));
-            push(
-                &mut out,
-                windows_env_path("PROGRAMFILES", "Claude/Claude.exe"),
-            );
-        }
-        "opencode" => {
-            push(
-                &mut out,
-                windows_env_path("LOCALAPPDATA", "Programs/OpenCode"),
-            );
-            push(
-                &mut out,
-                windows_env_path("LOCALAPPDATA", "Programs/OpenCode/OpenCode.exe"),
-            );
-            push(&mut out, windows_env_path("PROGRAMFILES", "OpenCode"));
-        }
-        "antigravity" => {
-            push(
-                &mut out,
-                windows_env_path("LOCALAPPDATA", "Programs/Antigravity"),
-            );
-            push(
-                &mut out,
-                windows_env_path("LOCALAPPDATA", "Programs/Antigravity/Antigravity.exe"),
-            );
-        }
-        "workbuddy" => {
-            push(
-                &mut out,
-                windows_env_path("LOCALAPPDATA", "Programs/WorkBuddy"),
-            );
-            push(
-                &mut out,
-                windows_env_path("LOCALAPPDATA", "Programs/WorkBuddy/WorkBuddy.exe"),
-            );
-        }
-        "trae-cn" => {
-            push(
-                &mut out,
-                windows_env_path("LOCALAPPDATA", "Programs/Trae CN"),
-            );
-            push(
-                &mut out,
-                windows_env_path("LOCALAPPDATA", "Programs/Trae CN/Trae CN.exe"),
-            );
-            push(&mut out, windows_env_path("PROGRAMFILES", "Trae CN"));
-            push(
-                &mut out,
-                windows_env_path("PROGRAMFILES", "Trae CN/Trae CN.exe"),
-            );
-        }
-        "qoder-cn" => {
-            push(
-                &mut out,
-                windows_env_path("LOCALAPPDATA", "Programs/Qoder CN"),
-            );
-            push(
-                &mut out,
-                windows_env_path("LOCALAPPDATA", "Programs/Qoder CN/Qoder CN.exe"),
-            );
-            push(&mut out, windows_env_path("PROGRAMFILES", "Qoder CN"));
-            push(
-                &mut out,
-                windows_env_path("PROGRAMFILES", "Qoder CN/Qoder CN.exe"),
-            );
+        "oh-my-pi" => {
+            // 官方 install.ps1 落盘目录：默认 `%LOCALAPPDATA%\omp`，可用 PI_INSTALL_DIR 覆盖
+            if let Some(dir) = env("PI_INSTALL_DIR") {
+                push_unique(&mut out, Some(dir.join("omp.exe")));
+            }
+            push_unique(&mut out, env_join(env, "LOCALAPPDATA", "omp/omp.exe"));
         }
         "omo" => {
             // Native installer writes into %USERPROFILE%\.local\bin; npm and
             // bun shims live in their own global bin dirs.
-            push(
-                &mut out,
-                windows_env_path("USERPROFILE", ".local/bin/omo.exe"),
-            );
-            push(&mut out, windows_env_path("APPDATA", "npm/omo.cmd"));
-            push(
-                &mut out,
-                windows_env_path("USERPROFILE", ".bun/bin/omo.exe"),
-            );
-            push(&mut out, windows_env_path("LOCALAPPDATA", "pnpm/omo.cmd"));
+            push_unique(&mut out, env_join(env, "USERPROFILE", ".local/bin/omo.exe"));
+            push_unique(&mut out, env_join(env, "APPDATA", "npm/omo.cmd"));
+            push_unique(&mut out, env_join(env, "USERPROFILE", ".bun/bin/omo.exe"));
+            push_unique(&mut out, env_join(env, "LOCALAPPDATA", "pnpm/omo.cmd"));
         }
         // CLI-only agents rely on PATH + PATHEXT; no extra App paths.
         _ => {}
@@ -489,3 +475,128 @@ static AGENTS: &[AgentSpec] = &[
         shared_root: None,
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn fake_env(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<PathBuf> {
+        let owned: Vec<(String, String)> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |name: &str| {
+            owned
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| PathBuf::from(v))
+        }
+    }
+
+    // 断言用字符串比较：Unix 上 `Path::join` 用 `/`，Windows 路径在单测里会被拼成混合分隔符。
+    fn norm(p: &std::path::Path) -> String {
+        p.to_string_lossy().replace('\\', "/")
+    }
+
+    fn has(dirs: &[PathBuf], want: &str) -> bool {
+        let want = want.replace('\\', "/");
+        dirs.iter().any(|p| norm(p) == want)
+    }
+
+    #[test]
+    fn pi_candidates_cover_managed_install() {
+        let env = fake_env(&[("USERPROFILE", r"C:\Users\alice")]);
+        let dirs = windows_bin_candidates_with_env(find("pi").expect("pi spec"), &env);
+        assert!(
+            has(&dirs, r"C:\Users\alice\.pi\agent\bin\pi.cmd"),
+            "{dirs:?}"
+        );
+    }
+
+    #[test]
+    fn pi_candidates_respect_env_overrides() {
+        let env = fake_env(&[
+            ("USERPROFILE", r"C:\Users\alice"),
+            ("PI_CODING_AGENT_DIR", r"D:\pi\agent"),
+            ("PI_MANAGED_BIN_DIR", r"D:\pi\bin"),
+        ]);
+        let dirs = windows_bin_candidates_with_env(find("pi").expect("pi spec"), &env);
+        assert!(has(&dirs, r"D:\pi\agent\bin\pi.cmd"), "{dirs:?}");
+        assert!(has(&dirs, r"D:\pi\bin\pi.cmd"), "{dirs:?}");
+    }
+
+    #[test]
+    fn oh_my_pi_candidates_cover_installer_dir() {
+        let env = fake_env(&[("LOCALAPPDATA", r"C:\Users\alice\AppData\Local")]);
+        let dirs = windows_bin_candidates_with_env(find("oh-my-pi").expect("oh-my-pi spec"), &env);
+        assert!(
+            has(&dirs, r"C:\Users\alice\AppData\Local\omp\omp.exe"),
+            "{dirs:?}"
+        );
+    }
+
+    #[test]
+    fn oh_my_pi_candidates_respect_install_dir() {
+        let env = fake_env(&[("PI_INSTALL_DIR", r"D:\omp")]);
+        let dirs = windows_bin_candidates_with_env(find("oh-my-pi").expect("oh-my-pi spec"), &env);
+        assert!(has(&dirs, r"D:\omp\omp.exe"), "{dirs:?}");
+    }
+
+    #[test]
+    fn opencode_candidates_cover_script_install() {
+        let env = fake_env(&[("USERPROFILE", r"C:\Users\alice")]);
+        let dirs = windows_bin_candidates_with_env(find("opencode").expect("opencode spec"), &env);
+        assert!(
+            has(&dirs, r"C:\Users\alice\.opencode\bin\opencode.exe"),
+            "{dirs:?}"
+        );
+    }
+
+    #[test]
+    fn opencode_candidates_respect_install_dir() {
+        let env = fake_env(&[("OPENCODE_INSTALL_DIR", r"D:\MyTools\OpenCode")]);
+        let dirs = windows_bin_candidates_with_env(find("opencode").expect("opencode spec"), &env);
+        assert!(has(&dirs, r"D:\MyTools\OpenCode\opencode.exe"), "{dirs:?}");
+    }
+
+    #[test]
+    fn desktop_apps_cover_all_three_roots() {
+        let env = fake_env(&[
+            ("LOCALAPPDATA", r"C:\Users\alice\AppData\Local"),
+            ("PROGRAMFILES", r"C:\Program Files"),
+            ("PROGRAMFILES(X86)", r"C:\Program Files (x86)"),
+        ]);
+        for name in [
+            "codex",
+            "claude-desktop",
+            "opencode",
+            "antigravity",
+            "workbuddy",
+            "trae-cn",
+            "qoder-cn",
+        ] {
+            let dirs = windows_bin_candidates_with_env(find(name).expect(name), &env);
+            let joined: Vec<String> = dirs.iter().map(|p| norm(p)).collect();
+            for root in [
+                "C:/Users/alice/AppData/Local/Programs/",
+                "C:/Program Files/",
+                "C:/Program Files (x86)/",
+            ] {
+                assert!(
+                    joined.iter().any(|p| p.starts_with(root)),
+                    "{name} 缺少 {root}: {joined:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cli_only_agents_have_no_windows_candidates() {
+        let env = fake_env(&[("USERPROFILE", r"C:\Users\alice")]);
+        for name in ["claude-code"] {
+            let dirs = windows_bin_candidates_with_env(find(name).expect(name), &env);
+            assert!(dirs.is_empty(), "{name}: {dirs:?}");
+        }
+    }
+}

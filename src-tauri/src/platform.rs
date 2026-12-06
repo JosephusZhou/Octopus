@@ -455,12 +455,177 @@ where
 }
 
 /// Search `PATH` for `binary_name`, applying PATHEXT on Windows and skipping shim dirs.
+///
+/// On Windows, if the process PATH does not contain `binary_name`, falls back to the
+/// user and machine registry PATH so agents installed after launch stay detectable
+/// without restarting the app. Non-Windows keeps the process PATH only.
 pub fn find_in_path<F>(binary_name: &str, is_shim: F) -> Option<PathBuf>
 where
     F: Fn(&str) -> bool + Copy,
 {
-    let path_var = std::env::var_os("PATH")?;
-    find_in_dirs(std::env::split_paths(&path_var), binary_name, is_shim)
+    find_in_path_with(
+        std::env::var_os("PATH"),
+        windows_registry_path_dirs,
+        binary_name,
+        is_shim,
+    )
+}
+
+fn find_in_path_with<F, R>(
+    process_path: Option<std::ffi::OsString>,
+    registry_dirs: R,
+    binary_name: &str,
+    is_shim: F,
+) -> Option<PathBuf>
+where
+    F: Fn(&str) -> bool + Copy,
+    R: FnOnce() -> Vec<PathBuf>,
+{
+    let process_dirs: Vec<PathBuf> = process_path
+        .map(|v| std::env::split_paths(&v).collect())
+        .unwrap_or_default();
+    if let Some(found) = find_in_dirs(process_dirs.iter().cloned(), binary_name, is_shim) {
+        return Some(found);
+    }
+    let extra_dirs = registry_dirs();
+    if extra_dirs.is_empty() {
+        return None;
+    }
+    let process_keys: Vec<String> = process_dirs.iter().map(|d| path_dedup_key(d)).collect();
+    let unseen: Vec<PathBuf> = dedup_path_dirs(extra_dirs)
+        .into_iter()
+        .filter(|d| !process_keys.contains(&path_dedup_key(d)))
+        .collect();
+    find_in_dirs(unseen, binary_name, is_shim)
+}
+
+/* ===== Windows registry PATH ===== */
+
+/// Directory dedup key. Windows compares paths case-insensitively and treats both
+/// separators as equal; other platforms keep the raw string so behaviour is unchanged.
+fn path_dedup_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if cfg!(windows) {
+        raw.replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Drop empty and duplicate directories, keeping first-occurrence order.
+pub fn dedup_path_dirs(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for dir in dirs {
+        let key = path_dedup_key(&dir);
+        if key.is_empty() || seen.iter().any(|k| k == &key) {
+            continue;
+        }
+        seen.push(key);
+        out.push(dir);
+    }
+    out
+}
+
+/// Process PATH directories first, registry directories after; deduplicated.
+#[cfg_attr(not(test), allow(dead_code))]
+fn merge_path_dirs(process: Vec<PathBuf>, registry: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut all = process;
+    all.extend(registry);
+    dedup_path_dirs(all)
+}
+
+/// Expand `%VAR%` references. A variable the lookup cannot resolve or that expands
+/// to empty makes the whole entry unusable, so the caller drops it instead of
+/// probing a literal `%VAR%` or relative/root path.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn expand_percent_vars(raw: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        let after = &rest[start + 1..];
+        let end = after.find('%')?;
+        out.push_str(&rest[..start]);
+        let val = lookup(&after[..end])?;
+        if val.is_empty() {
+            return None;
+        }
+        out.push_str(&val);
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// Parse a raw registry PATH value: `;` separated entries, optionally quoted and
+/// possibly containing `%VAR%` references.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn parse_registry_path_value(
+    raw: &str,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Vec<PathBuf> {
+    raw.split(';')
+        .map(|entry| entry.trim().trim_matches('"'))
+        .filter(|entry| !entry.is_empty())
+        .filter_map(|entry| expand_percent_vars(entry, lookup))
+        .map(PathBuf::from)
+        .collect()
+}
+
+#[cfg(windows)]
+fn open_reg_env_key(hive: winreg::HKEY, subkey: &str) -> Option<winreg::RegKey> {
+    winreg::RegKey::predef(hive).open_subkey(subkey).ok()
+}
+
+#[cfg(windows)]
+fn reg_nonempty_string(key: &winreg::RegKey, name: &str) -> Option<String> {
+    let value: String = key.get_value(name).ok()?;
+    if value.trim().is_empty() {
+        return None;
+    }
+    Some(value)
+}
+
+/// Directories from the user and machine registry PATH. Any read failure yields an
+/// empty list so scanning silently falls back to the process PATH.
+#[cfg(windows)]
+pub fn windows_registry_path_dirs() -> Vec<PathBuf> {
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+
+    let hkcu_env = open_reg_env_key(HKEY_CURRENT_USER, "Environment");
+    let hklm_env = open_reg_env_key(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+    );
+
+    let process_lookup = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let lookup = |name: &str| {
+        if let Some(v) = process_lookup(name) {
+            return Some(v);
+        }
+        for key in [&hkcu_env, &hklm_env].into_iter().flatten() {
+            if let Some(raw) = reg_nonempty_string(key, name) {
+                // 1-level expand against process env to avoid cycles between registry vars.
+                return expand_percent_vars(&raw, &process_lookup).filter(|v| !v.is_empty());
+            }
+        }
+        None
+    };
+
+    let mut dirs = Vec::new();
+    for key in [&hkcu_env, &hklm_env].into_iter().flatten() {
+        if let Some(raw) = reg_nonempty_string(key, "Path") {
+            dirs.extend(parse_registry_path_value(&raw, &lookup));
+        }
+    }
+    dirs
+}
+
+#[cfg(not(windows))]
+pub fn windows_registry_path_dirs() -> Vec<PathBuf> {
+    Vec::new()
 }
 
 fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
@@ -527,19 +692,49 @@ fn managed_cli_bin_dirs_for_home(home: &Path) -> Vec<PathBuf> {
 
     #[cfg(windows)]
     {
-        for relative in [
-            "AppData/Roaming/npm",
-            "AppData/Local/pnpm",
-            "AppData/Local/Volta/bin",
-        ] {
-            push_unique_path(&mut dirs, home.join(relative));
-        }
-        if let Some(nvm_home) = std::env::var_os("NVM_HOME") {
-            push_unique_path(&mut dirs, PathBuf::from(nvm_home));
-        }
+        windows_managed_bin_dirs_for_home(home, &|var| windows_env_path(var, ""), &mut dirs);
     }
 
     dirs
+}
+
+/// `managed_cli_bin_dirs_for_home` 的 Windows 分支；env 由调用方注入，便于跨平台单测。
+#[cfg(any(windows, test))]
+fn windows_managed_bin_dirs_for_home(
+    home: &Path,
+    env: &dyn Fn(&str) -> Option<PathBuf>,
+    dirs: &mut Vec<PathBuf>,
+) {
+    for relative in [
+        "AppData/Roaming/npm",
+        "AppData/Local/pnpm",
+        "AppData/Local/Volta/bin",
+        // Agent 官方安装器的默认落盘目录（这些安装器不一定写 PATH）
+        ".pi/agent/bin",
+        "AppData/Local/omp",
+        ".opencode/bin",
+        "scoop/shims",
+        ".cargo/bin",
+        "AppData/Local/Yarn/bin",
+    ] {
+        push_unique_path(dirs, home.join(relative));
+    }
+
+    for var in ["NVM_HOME", "NVM_SYMLINK", "PNPM_HOME"] {
+        if let Some(dir) = env(var) {
+            push_unique_path(dirs, dir);
+        }
+    }
+
+    // fnm 的 Windows 布局是 `<fnm-dir>\node-versions\<version>\installation`，没有 bin 子层。
+    append_version_bin_dirs(
+        dirs,
+        &home.join("AppData/Roaming/fnm/node-versions"),
+        &["installation"],
+    );
+    if let Some(fnm_dir) = env("FNM_DIR") {
+        append_version_bin_dirs(dirs, &fnm_dir.join("node-versions"), &["installation"]);
+    }
 }
 
 /// Find a CLI in known user-level package/version-manager directories.
@@ -1270,6 +1465,53 @@ mod tests {
     }
 
     #[test]
+    fn windows_managed_dirs_cover_agent_installers_and_version_managers() {
+        let base = std::env::temp_dir().join(format!(
+            "octopus-windows-managed-bin-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let expected = [
+            "AppData/Roaming/npm",
+            "AppData/Local/pnpm",
+            "AppData/Local/Volta/bin",
+            ".pi/agent/bin",
+            "AppData/Local/omp",
+            ".opencode/bin",
+            "scoop/shims",
+            ".cargo/bin",
+            "AppData/Local/Yarn/bin",
+            "nvm-current",
+            "pnpm-home",
+            "AppData/Roaming/fnm/node-versions/v22.1.0/installation",
+            "custom-fnm/node-versions/v24.0.0/installation",
+        ];
+        for relative in expected {
+            fs::create_dir_all(base.join(relative)).unwrap();
+        }
+
+        let mut dirs = Vec::new();
+        windows_managed_bin_dirs_for_home(
+            &base,
+            &|name: &str| match name {
+                "NVM_SYMLINK" => Some(base.join("nvm-current")),
+                "PNPM_HOME" => Some(base.join("pnpm-home")),
+                "FNM_DIR" => Some(base.join("custom-fnm")),
+                _ => None,
+            },
+            &mut dirs,
+        );
+
+        for relative in expected {
+            assert!(
+                dirs.contains(&base.join(relative)),
+                "缺少 {relative}: {dirs:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn find_in_dirs_finds_cli_without_path_environment() {
         let base = std::env::temp_dir().join(format!(
             "octopus-managed-bin-find-test-{}",
@@ -1284,6 +1526,140 @@ mod tests {
         let found = find_in_dirs(vec![bin], "pi", |_| false);
         assert_eq!(found, Some(pi));
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_registry_path_expands_percent_vars() {
+        let env = |name: &str| match name {
+            "USERPROFILE" => Some(r"C:\Users\alice".to_string()),
+            _ => None,
+        };
+        let dirs = parse_registry_path_value(
+            r#"%USERPROFILE%\.pi\agent\bin;C:\Tools;%NOPE%\bin;;"C:\Program Files\Git\cmd""#,
+            &env,
+        );
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from(r"C:\Users\alice\.pi\agent\bin"),
+                PathBuf::from(r"C:\Tools"),
+                PathBuf::from(r"C:\Program Files\Git\cmd"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_registry_path_skips_unusable_entries() {
+        let env = |name: &str| match name {
+            "EMPTY" => Some(String::new()),
+            _ => None,
+        };
+        assert_eq!(
+            parse_registry_path_value(r"%NOPE%\bin;%EMPTY%\bin;C:\Tools", &env),
+            vec![PathBuf::from(r"C:\Tools")]
+        );
+        // Unterminated `%` cannot be expanded, so the entry is dropped.
+        assert!(parse_registry_path_value(r"C:\%FOO", &env).is_empty());
+        assert!(parse_registry_path_value("", &env).is_empty());
+        assert!(parse_registry_path_value("  ;  ", &env).is_empty());
+    }
+
+    #[test]
+    fn find_in_path_with_skips_registry_on_hit_and_handles_missing_process_path() {
+        use std::cell::Cell;
+        let base = std::env::temp_dir().join(format!(
+            "octopus-find-in-path-with-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let proc_dir = base.join("proc");
+        let reg_dir = base.join("reg");
+        fs::create_dir_all(&proc_dir).unwrap();
+        fs::create_dir_all(&reg_dir).unwrap();
+        let proc_bin = proc_dir.join("pi");
+        let reg_bin = reg_dir.join("omp");
+        fs::write(&proc_bin, "").unwrap();
+        fs::write(&reg_bin, "").unwrap();
+
+        // 进程 PATH 命中时不读取注册表
+        let called = Cell::new(false);
+        let hit = find_in_path_with(
+            Some(std::env::join_paths([&proc_dir]).unwrap()),
+            || {
+                called.set(true);
+                vec![reg_dir.clone()]
+            },
+            "pi",
+            |_| false,
+        );
+        assert_eq!(hit, Some(proc_bin));
+        assert!(!called.get());
+
+        // 进程 PATH 未命中时才回退注册表
+        let hit_reg = find_in_path_with(
+            Some(std::env::join_paths([&proc_dir]).unwrap()),
+            || vec![proc_dir.clone(), reg_dir.clone()],
+            "omp",
+            |_| false,
+        );
+        assert_eq!(hit_reg, Some(reg_bin.clone()));
+
+        // 进程 PATH 缺失时仍能搜到注册表目录
+        let hit_no_env = find_in_path_with(None, || vec![reg_dir.clone()], "omp", |_| false);
+        assert_eq!(hit_no_env, Some(reg_bin));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn merge_path_dirs_keeps_process_first_and_dedups() {
+        let process = vec![PathBuf::from("/a"), PathBuf::from("/b")];
+        let registry = vec![PathBuf::from("/b"), PathBuf::from("/c")];
+        assert_eq!(
+            merge_path_dirs(process, registry),
+            vec![
+                PathBuf::from("/a"),
+                PathBuf::from("/b"),
+                PathBuf::from("/c")
+            ]
+        );
+    }
+
+    #[test]
+    fn dedup_path_dirs_drops_empty_and_duplicate_entries() {
+        assert_eq!(
+            dedup_path_dirs(vec![
+                PathBuf::from(""),
+                PathBuf::from("/a"),
+                PathBuf::from("/a")
+            ]),
+            vec![PathBuf::from("/a")]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dedup_path_dirs_is_case_insensitive_on_windows() {
+        assert_eq!(
+            dedup_path_dirs(vec![
+                PathBuf::from(r"C:\Tools"),
+                PathBuf::from(r"c:\tools\")
+            ]),
+            vec![PathBuf::from(r"C:\Tools")]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn registry_path_value_returns_none_for_missing_key() {
+        use winreg::enums::HKEY_CURRENT_USER;
+        assert!(open_reg_env_key(HKEY_CURRENT_USER, r"Software\__octopus_no_such_key__").is_none());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn windows_registry_path_dirs_is_empty_off_windows() {
+        assert!(windows_registry_path_dirs().is_empty());
     }
 
     #[test]

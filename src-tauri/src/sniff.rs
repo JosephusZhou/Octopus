@@ -28,6 +28,25 @@ fn resolve_path(path: &str) -> Option<PathBuf> {
     }
 }
 
+/// 静态安装路径解析：目录型候选（如 `.app` 或 Windows 产品目录）直接命中；
+/// 文件型候选统一经 `platform::candidate_executable_names` 查找（Windows 按 PATHEXT
+/// 优先命中 `.exe`/`.cmd`，无扩展名兜底），避免优先误命中同目录下的无扩展名脚本。
+fn resolve_install_candidate(path: &Path) -> Option<PathBuf> {
+    if path.is_dir() {
+        return Some(path.to_path_buf());
+    }
+    let parent = path.parent()?;
+    let name = path.file_name()?.to_string_lossy().to_string();
+    first_existing_candidate(parent, &platform::candidate_executable_names(&name))
+}
+
+fn first_existing_candidate(parent: &Path, names: &[String]) -> Option<PathBuf> {
+    names
+        .iter()
+        .map(|name| parent.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
 /// A path that lives in a CLI shim/interceptor location rather than a real
 /// install location. Tools like cmux prepend `$TMPDIR/cmux-cli-shims/<uuid>/`
 /// to PATH and drop same-named wrapper scripts there to re-route
@@ -148,7 +167,7 @@ fn collect_install_paths(spec: &crate::agents::AgentSpec) -> Vec<String> {
 
     // 1. Check static bin_paths (unix/macOS style kept for all platforms)
     for p in spec.bin_paths {
-        if let Some(resolved) = resolve_path(p) {
+        if let Some(resolved) = resolve_install_candidate(&PathBuf::from(expand_tilde(p))) {
             let path_str = resolved.to_string_lossy().to_string();
             if !is_shim_path(&path_str) && !install_paths.contains(&path_str) {
                 install_paths.push(path_str);
@@ -160,8 +179,8 @@ fn collect_install_paths(spec: &crate::agents::AgentSpec) -> Vec<String> {
     #[cfg(windows)]
     {
         for p in crate::agents::windows_bin_candidates(spec) {
-            if p.exists() {
-                let path_str = p.to_string_lossy().to_string();
+            if let Some(resolved) = resolve_install_candidate(&p) {
+                let path_str = resolved.to_string_lossy().to_string();
                 if !is_shim_path(&path_str) && !install_paths.contains(&path_str) {
                     install_paths.push(path_str);
                 }
@@ -267,7 +286,66 @@ fn order_install_paths(paths: &mut Vec<String>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_agent_installed, is_shim_path};
+    use super::{
+        first_existing_candidate, is_agent_installed, is_shim_path, resolve_install_candidate,
+    };
+    use std::fs;
+
+    #[test]
+    fn install_candidate_resolves_exe_cmd_and_directories() {
+        let base = std::env::temp_dir().join(format!(
+            "octopus-install-candidate-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("Codex.app")).unwrap();
+        fs::write(base.join("omo.exe"), "").unwrap();
+        fs::write(base.join("pi.cmd"), "").unwrap();
+        fs::write(base.join("opencode"), "#!/bin/sh\n").unwrap();
+        fs::write(base.join("opencode.exe"), "").unwrap();
+
+        // 目录型候选仍按原样命中
+        assert_eq!(
+            resolve_install_candidate(&base.join("Codex.app")),
+            Some(base.join("Codex.app"))
+        );
+        // 仅无扩展名文件时仍可命中
+        fs::write(base.join("claude"), "").unwrap();
+        assert_eq!(
+            resolve_install_candidate(&base.join("claude")),
+            Some(base.join("claude"))
+        );
+        // 同目录同时存在无扩展名脚本和 .exe 时，按候选顺序优先命中 .exe
+        assert_eq!(
+            first_existing_candidate(&base, &["opencode.exe".to_string(), "opencode".to_string()]),
+            Some(base.join("opencode.exe"))
+        );
+        // 未带扩展名的静态路径按候选名补扩展名后命中
+        assert_eq!(
+            first_existing_candidate(
+                &base,
+                &[
+                    "omo".to_string(),
+                    "omo.exe".to_string(),
+                    "omo.cmd".to_string()
+                ]
+            ),
+            Some(base.join("omo.exe"))
+        );
+        assert_eq!(
+            first_existing_candidate(&base, &["pi".to_string(), "pi.cmd".to_string()]),
+            Some(base.join("pi.cmd"))
+        );
+        // 目录不会被当成可执行候选
+        assert_eq!(
+            first_existing_candidate(&base, &["Codex.app".to_string()]),
+            None
+        );
+        // 不存在的路径仍然解析失败
+        assert_eq!(resolve_install_candidate(&base.join("nope")), None);
+
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn unknown_agent_is_not_installed() {
