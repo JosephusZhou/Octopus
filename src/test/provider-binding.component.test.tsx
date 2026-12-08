@@ -163,6 +163,7 @@ function defaultHandler(cmd: string, payload: Record<string, unknown>): unknown 
     case "get_provider_delete_impact":
       return ["Claude 环境「测试环境」：~/.test（保留环境，清除连接和模型）"];
     case "get_provider_sync_status":
+    case "get_paused_provider_bindings":
       return [];
     case "list_claude_environments":
     case "list_codex_environments":
@@ -199,6 +200,35 @@ beforeEach(() => {
   nativeViewBound = true;
   bridge.reset();
   bridge.invoke = vi.fn(async (cmd, payload) => defaultHandler(cmd, payload));
+});
+
+it("供应商页面展示暂停原因并允许解绑已无法读取的目标", async () => {
+  let paused = true;
+  bridge.invoke = vi.fn(async (cmd, payload) => {
+    if (cmd === "get_paused_provider_bindings") {
+      return paused
+        ? [
+            {
+              sourceId: "source-a",
+              agent: "omo",
+              target: "router",
+              message: "同步已暂停：配置无法读取",
+            },
+          ]
+        : [];
+    }
+    if (cmd === "unbind_agent_provider") {
+      expect(payload).toEqual({ agent: "omo", providerId: "router" });
+      paused = false;
+      return null;
+    }
+    return defaultHandler(cmd, payload);
+  });
+  render(<AiProviders />);
+  await screen.findByText("部分配置同步已暂停");
+  fireEvent.click(screen.getByRole("button", { name: "解除绑定" }));
+  await waitFor(() => expect(screen.queryByText("部分配置同步已暂停")).toBeNull());
+  expect(screen.getByText("来源A")).toBeTruthy();
 });
 
 describe("模型配置页的绑定交互", () => {

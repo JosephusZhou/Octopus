@@ -140,8 +140,15 @@ fn get_connection() -> Result<Connection, String> {
             pending INTEGER NOT NULL, last_error TEXT NOT NULL,
             PRIMARY KEY(source_id, target, file_path)
          );
+         CREATE TABLE IF NOT EXISTS provider_sync_paused (
+             source_id TEXT NOT NULL, agent TEXT NOT NULL, target TEXT NOT NULL,
+             message TEXT NOT NULL, PRIMARY KEY(agent, target)
+         );
          CREATE TABLE IF NOT EXISTS provider_binding_migration_status (
             id INTEGER PRIMARY KEY CHECK(id=1), last_error TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS provider_binding_migration_errors (
+             target TEXT PRIMARY KEY, message TEXT NOT NULL
          );
          CREATE TABLE IF NOT EXISTS provider_binding_migration (
             target TEXT PRIMARY KEY
@@ -1315,6 +1322,8 @@ pub fn delete_ai_provider_row(id: &str) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     conn.execute("DELETE FROM provider_sync_files WHERE source_id=?1", [id])
         .map_err(|e| e.to_string())?;
+    conn.execute("DELETE FROM provider_sync_paused WHERE source_id=?1", [id])
+        .map_err(|e| e.to_string())?;
     conn.execute("DELETE FROM provider_sync_state WHERE source_id = ?1", [id])
         .map_err(|e| e.to_string())?;
     conn.commit().map_err(|e| e.to_string())
@@ -1414,6 +1423,11 @@ pub fn upsert_agent_provider_binding(
     conn.execute(
         "DELETE FROM agent_provider_bindings WHERE agent_type = ?1 AND agent_provider_id = ?2",
         params![agent_type, agent_provider_id],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute(
+        "DELETE FROM provider_sync_paused WHERE agent=?1 AND target=?2 AND source_id<>?3",
+        params![agent_type, agent_provider_id, ai_provider_id],
     )
     .map_err(|e| e.to_string())?;
     let now = SystemTime::now()
@@ -1835,6 +1849,21 @@ pub fn clear_agent_target_binding(agent: &str, target: &str) -> Result<(), Strin
     let mut connection = get_connection()?;
     let tx = connection.transaction().map_err(|e| e.to_string())?;
     tx.execute(
+        "DELETE FROM provider_sync_paused WHERE agent=?1 AND target=?2",
+        params![agent, target],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "DELETE FROM provider_binding_migration_errors WHERE target=?1",
+        [format!("agent:{agent}")],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "DELETE FROM provider_sync_files WHERE target=?1",
+        [format!("{agent}/{target}")],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
         "DELETE FROM provider_binding_intents WHERE agent_type=?1 AND target_id=?2",
         params![agent, target],
     )
@@ -1845,7 +1874,8 @@ pub fn clear_agent_target_binding(agent: &str, target: &str) -> Result<(), Strin
     )
     .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
-    mark_binding_migrated(&format!("agent:{agent}:{target}"))
+    mark_binding_migrated(&format!("agent:{agent}:{target}"))?;
+    mark_binding_migrated(&format!("agent:{agent}"))
 }
 pub fn agent_target_source(agent: &str, target: &str) -> Result<Option<String>, String> {
     let conn = get_connection()?;
@@ -1890,6 +1920,55 @@ pub fn provider_sync_due(id: &str) -> Result<bool, String> {
         .map_err(|e| e.to_string())
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PausedProviderBinding {
+    pub source_id: String,
+    pub agent: String,
+    pub target: String,
+    pub message: String,
+}
+
+pub fn paused_provider_bindings() -> Result<Vec<PausedProviderBinding>, String> {
+    let conn = get_connection()?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT source_id,agent,target,message FROM provider_sync_paused ORDER BY agent,target",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(PausedProviderBinding {
+                source_id: r.get(0)?,
+                agent: r.get(1)?,
+                target: r.get(2)?,
+                message: r.get(3)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
+}
+
+pub fn pause_provider_binding(
+    source: &str,
+    agent: &str,
+    target: &str,
+    message: &str,
+) -> Result<(), String> {
+    get_connection()?.execute("INSERT INTO provider_sync_paused(source_id,agent,target,message) VALUES (?1,?2,?3,?4) ON CONFLICT(agent,target) DO UPDATE SET source_id=excluded.source_id,message=excluded.message", params![source,agent,target,message]).map_err(|e| e.to_string())?;
+    clear_target_file_errors(source, &format!("{agent}/{target}"))
+}
+
+pub fn resume_provider_bindings() -> Result<(), String> {
+    let mut conn = get_connection()?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    tx.execute("UPDATE provider_sync_state SET pending=1,next_retry=0 WHERE source_id IN (SELECT source_id FROM provider_sync_paused)", []).map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM provider_sync_paused", [])
+        .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
 /// Journal only non-secret provider metadata before the first native file write.
 /// Binding, pending source and recovery intent are committed together.
 pub fn begin_binding_intent(
@@ -1901,6 +1980,11 @@ pub fn begin_binding_intent(
 ) -> Result<(), String> {
     let mut connection = get_connection()?;
     let tx = connection.transaction().map_err(|e| e.to_string())?;
+    tx.execute(
+        "DELETE FROM provider_sync_paused WHERE agent=?1 AND target IN (?2,?3)",
+        params![agent, target, previous],
+    )
+    .map_err(|e| e.to_string())?;
     tx.execute(
         "DELETE FROM provider_binding_intents WHERE agent_type=?1 AND target_id IN (?2,?3)",
         params![agent, target, previous],
@@ -1968,6 +2052,37 @@ pub fn clear_target_file_errors(source: &str, target: &str) -> Result<(), String
 pub fn set_binding_migration_error(error: &str) -> Result<(), String> {
     get_connection()?.execute("INSERT INTO provider_binding_migration_status(id,last_error) VALUES (1,?1) ON CONFLICT(id) DO UPDATE SET last_error=excluded.last_error",[error]).map_err(|e|e.to_string())?;
     Ok(())
+}
+pub fn set_target_migration_error(target: &str, message: &str) -> Result<(), String> {
+    let conn = get_connection()?;
+    if message.is_empty() {
+        conn.execute("DELETE FROM provider_binding_migration_errors WHERE target=?1", [target])
+    } else {
+        conn.execute("INSERT INTO provider_binding_migration_errors(target,message) VALUES (?1,?2) ON CONFLICT(target) DO UPDATE SET message=excluded.message", params![target,message])
+    }.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn target_migration_errors() -> Result<Vec<(String, String)>, String> {
+    let conn = get_connection()?;
+    let mut stmt = conn
+        .prepare("SELECT target,message FROM provider_binding_migration_errors ORDER BY target")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
+}
+
+pub fn agent_bindings(agent: &str) -> Result<Vec<(String, String)>, String> {
+    let conn = get_connection()?;
+    let mut stmt = conn.prepare("SELECT ai_provider_id,agent_provider_id FROM agent_provider_bindings WHERE agent_type=?1").map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([agent], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 pub fn binding_migration_error() -> Result<String, String> {
     get_connection()?

@@ -842,6 +842,13 @@ fn get_config_inner(check_installation: bool) -> Result<AgentModelConfigView, St
     let installed = crate::sniff::is_agent_installed("opencode");
 
     let (path, is_jsonc, root, exists) = load_or_empty_config()?;
+    if !check_installation
+        && [PROVIDERS_KEY, "provider"]
+            .iter()
+            .any(|key| root.get(*key).is_some_and(|p| !p.is_object()))
+    {
+        return Err("供应商配置 providers/provider 必须是对象".into());
+    }
     let credential_path = auth_path()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();

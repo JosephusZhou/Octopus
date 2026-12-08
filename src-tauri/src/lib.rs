@@ -1352,7 +1352,19 @@ async fn get_provider_delete_impact(id: String) -> Result<Vec<String>, String> {
     provider_sync::impact(&id)
 }
 #[tauri::command]
+async fn get_paused_provider_bindings() -> Result<Vec<db::PausedProviderBinding>, String> {
+    db::paused_provider_bindings()
+}
+#[tauri::command]
 async fn get_provider_sync_status() -> Result<Vec<provider_sync::SyncResult>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let _guard = provider_sync::lock()?;
+        provider_sync::reconcile_agent_bindings()?;
+        let _ = provider_sync::migrate_bindings();
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let mut results: Vec<provider_sync::SyncResult> = db::provider_sync_states()?
         .into_iter()
         .filter(|(_, _, pending, _)| *pending)
@@ -1371,6 +1383,13 @@ async fn get_provider_sync_status() -> Result<Vec<provider_sync::SyncResult>, St
         })
         .collect();
     let migration_error = db::binding_migration_error()?;
+    for (target, message) in db::target_migration_errors()? {
+        results.push(provider_sync::SyncResult {
+            target: format!("旧配置绑定迁移/{target}"),
+            ok: false,
+            message,
+        });
+    }
     if !migration_error.is_empty() {
         results.push(provider_sync::SyncResult {
             target: "旧配置绑定迁移".into(),
@@ -1391,13 +1410,32 @@ async fn get_provider_sync_status() -> Result<Vec<provider_sync::SyncResult>, St
 async fn retry_provider_sync() -> Result<Vec<provider_sync::SyncResult>, String> {
     tauri::async_runtime::spawn_blocking(|| {
         let _guard = provider_sync::lock()?;
+        db::resume_provider_bindings()?;
         let _ = provider_sync::migrate_bindings();
         for (id, deleting, pending, _) in db::provider_sync_states()? {
             if pending {
                 db::mark_provider_sync(&id, deleting)?;
             }
         }
-        provider_sync::run_pending()
+        let mut results = provider_sync::run_pending()?;
+        for paused in db::paused_provider_bindings()? {
+            let target = format!("{}/{}", paused.agent, paused.target);
+            if !results.iter().any(|r| r.target == target && !r.ok) {
+                results.push(provider_sync::SyncResult {
+                    target,
+                    ok: false,
+                    message: paused.message,
+                });
+            }
+        }
+        for (target, message) in db::target_migration_errors()? {
+            results.push(provider_sync::SyncResult {
+                target: format!("旧配置绑定迁移/{target}"),
+                ok: false,
+                message,
+            });
+        }
+        Ok(results)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1406,7 +1444,13 @@ async fn retry_provider_sync() -> Result<Vec<provider_sync::SyncResult>, String>
 async fn unbind_agent_provider(agent: String, provider_id: String) -> Result<(), String> {
     let _guard = provider_sync::lock()?;
     agent_model_config::ModelConfigAgent::parse(&agent)?;
-    db::clear_agent_target_binding(&agent, &provider_id)
+    let source = db::agent_target_source(&agent, &provider_id)?;
+    db::clear_agent_target_binding(&agent, &provider_id)?;
+    if let Some(source) = source {
+        db::mark_provider_sync(&source, false)?;
+        provider_sync::run_source(&source)?;
+    }
+    Ok(())
 }
 
 /* ===== Agent provider bindings (全局供应商 → opencode/pi 绑定) ===== */
@@ -2189,6 +2233,7 @@ pub fn run() {
             get_provider_delete_impact,
             retry_provider_sync,
             get_provider_sync_status,
+            get_paused_provider_bindings,
             unbind_agent_provider,
             list_agent_provider_bindings,
             add_agent_provider_binding,

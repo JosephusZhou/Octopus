@@ -268,6 +268,9 @@ fn sync_agent(
 ) -> Result<(), String> {
     let view = agent_sync_view(agent)?;
     let provider = view.providers.iter().find(|p| p.id == target);
+    if !deleting && provider.is_none() {
+        return db::clear_agent_target_binding(agent.id(), target);
+    }
     let source = if deleting {
         None
     } else {
@@ -377,21 +380,51 @@ fn complete_binding_intent(
     write_provider(agent, payload)?;
     db::finish_binding_intent(agent.id(), target)
 }
+fn pause_binding(source: &str, agent: &str, target: &str, error: &str) -> Result<String, String> {
+    let message = format!("同步已暂停：{error}；请修复配置后重试，或解除绑定");
+    db::pause_provider_binding(source, agent, target, &message)?;
+    Ok(message)
+}
 pub fn run_source(id: &str) -> Result<Vec<SyncResult>, String> {
     let deleting = db::provider_sync_states()?
         .iter()
         .any(|(s, d, _, _)| s == id && *d);
     let mut results = Vec::new();
     let mut failed_intents = HashSet::new();
+    let paused = db::paused_provider_bindings()?;
+    let mut paused_targets: HashSet<String> = paused
+        .iter()
+        .filter(|p| p.source_id == id)
+        .map(|p| format!("{}/{}", p.agent, p.target))
+        .collect();
     if !deleting {
         for (agent, target, raw) in db::binding_intents(id)? {
             let label = format!("{agent}/{target}");
-            let result = ModelConfigAgent::parse(&agent).and_then(|a| {
-                reconcile_target(id, &label, || complete_binding_intent(id, a, &target, &raw))
-            });
-            if result.is_err() {
+            if paused_targets.contains(&label) {
                 failed_intents.insert((agent, target));
-                results.push(item(label, result));
+                continue;
+            }
+            let result = ModelConfigAgent::parse(&agent).and_then(|a| {
+                if !crate::sniff::is_agent_installed(a.id()) {
+                    let view = agent_sync_view(a)?;
+                    if !view.config_exists {
+                        return db::clear_agent_target_binding(a.id(), &target);
+                    }
+                }
+                reconcile_target(id, &label, || {
+                    agent_sync_view(a)?;
+                    complete_binding_intent(id, a, &target, &raw)
+                })
+            });
+            if let Err(error) = result {
+                let message = if error.starts_with("配置同步冲突：") {
+                    error
+                } else {
+                    paused_targets.insert(label.clone());
+                    pause_binding(id, &agent, &target, &error)?
+                };
+                failed_intents.insert((agent, target));
+                results.push(item(label, Err(message)));
             }
         }
     }
@@ -436,7 +469,23 @@ pub fn run_source(id: &str) -> Result<Vec<SyncResult>, String> {
         results.push(item(format!("Codex/{}", env.name), result));
     }
     for b in db::load_agent_provider_bindings(id)? {
+        let label = format!("{}/{}", b.agent_type, b.agent_provider_id);
+        if !deleting && paused_targets.contains(&label) {
+            continue;
+        }
         if failed_intents.contains(&(b.agent_type.clone(), b.agent_provider_id.clone())) {
+            continue;
+        }
+        let check = ModelConfigAgent::parse(&b.agent_type)
+            .and_then(|a| reconcile_target(id, &label, || agent_sync_view(a).map(|_| ())));
+        if let Err(error) = check {
+            if deleting {
+                results.push(item(label, Err(error)));
+                continue;
+            }
+            let message = pause_binding(id, &b.agent_type, &b.agent_provider_id, &error)?;
+            paused_targets.insert(label.clone());
+            results.push(item(label, Err(message)));
             continue;
         }
         results.push(item(
@@ -452,7 +501,7 @@ pub fn run_source(id: &str) -> Result<Vec<SyncResult>, String> {
     }
     let error = results
         .iter()
-        .filter(|r| !r.ok)
+        .filter(|r| !r.ok && (deleting || !paused_targets.contains(&r.target)))
         .map(|r| format!("{}：{}", r.target, r.message))
         .collect::<Vec<_>>()
         .join("；");
@@ -477,6 +526,51 @@ pub fn run_pending() -> Result<Vec<SyncResult>, String> {
         }
     }
     Ok(results)
+}
+pub fn reconcile_agent_bindings() -> Result<(), String> {
+    for (source, deleting, _, _) in db::provider_sync_states()? {
+        let intents = db::binding_intents(&source)?;
+        let mut changed = false;
+        for binding in db::load_agent_provider_bindings(&source)? {
+            if intents
+                .iter()
+                .any(|(a, t, _)| a == &binding.agent_type && t == &binding.agent_provider_id)
+            {
+                continue;
+            }
+            let agent = ModelConfigAgent::parse(&binding.agent_type)?;
+            let label = format!("{}/{}", binding.agent_type, binding.agent_provider_id);
+            let mut missing = false;
+            let result = reconcile_target(&source, &label, || {
+                let view = agent_sync_view(agent)?;
+                missing = !view
+                    .providers
+                    .iter()
+                    .any(|p| p.id == binding.agent_provider_id);
+                Ok(())
+            });
+            match result {
+                Ok(()) if missing && !deleting => {
+                    db::clear_agent_target_binding(agent.id(), &binding.agent_provider_id)?;
+                    changed = true;
+                }
+                Err(error) if !deleting => {
+                    db::pause_provider_binding(
+                        &source,
+                        agent.id(),
+                        &binding.agent_provider_id,
+                        &format!("同步已暂停：{error}；请修复配置后重试，或解除绑定"),
+                    )?;
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        if changed {
+            run_source(&source)?;
+        }
+    }
+    Ok(())
 }
 pub fn validate_change(id: &str, types: &[String]) -> Result<(), String> {
     if !db::load_claude_envs_by_provider(id)?.is_empty() && !types.iter().any(|t| t == "anthropic")
@@ -755,7 +849,26 @@ fn migrate_codex(mut env: crate::codex_env::CodexEnvironmentRow) -> Result<(), S
     db::mark_binding_migrated(&target)
 }
 fn migrate_agent(agent: ModelConfigAgent) -> Result<(), String> {
-    let view = agent_sync_view(agent)?;
+    let migration_target = format!("agent:{}", agent.id());
+    let mut view = None;
+    let (result, _) = crate::config_sync_io::reconcile(|| {
+        view = Some(agent_sync_view(agent)?);
+        Ok(())
+    });
+    if let Err(error) = result {
+        let bindings = db::agent_bindings(agent.id())?;
+        if !bindings.is_empty() {
+            for (source, target) in bindings {
+                pause_binding(&source, agent.id(), &target, &error)?;
+            }
+            return Ok(());
+        }
+        if db::binding_migrated(&migration_target)? {
+            return Ok(());
+        }
+        return Err(error);
+    }
+    let view = view.ok_or("未能读取 Agent 配置")?;
     let mut errors = Vec::new();
     for provider in view.providers {
         let target = format!("agent:{}:{}", agent.id(), provider.id);
@@ -789,6 +902,7 @@ fn migrate_agent(agent: ModelConfigAgent) -> Result<(), String> {
         }
     }
     if errors.is_empty() {
+        db::mark_binding_migrated(&migration_target)?;
         Ok(())
     } else {
         Err(errors.join("；"))
@@ -799,12 +913,24 @@ fn migrate_agent(agent: ModelConfigAgent) -> Result<(), String> {
 pub fn migrate_bindings() -> Result<(), String> {
     let mut errors = Vec::new();
     for env in db::load_claude_environment_rows()? {
-        if let Err(error) = migrate_claude(env) {
+        let target = format!("claude:{}", env.id);
+        let result = migrate_claude(env);
+        db::set_target_migration_error(
+            &target,
+            result.as_ref().err().map(String::as_str).unwrap_or(""),
+        )?;
+        if let Err(error) = result {
             errors.push(error);
         }
     }
     for env in db::load_codex_environment_rows()? {
-        if let Err(error) = migrate_codex(env) {
+        let target = format!("codex:{}", env.id);
+        let result = migrate_codex(env);
+        db::set_target_migration_error(
+            &target,
+            result.as_ref().err().map(String::as_str).unwrap_or(""),
+        )?;
+        if let Err(error) = result {
             errors.push(error);
         }
     }
@@ -814,12 +940,17 @@ pub fn migrate_bindings() -> Result<(), String> {
         ModelConfigAgent::OhMyPi,
         ModelConfigAgent::Omo,
     ] {
-        if let Err(error) = migrate_agent(agent) {
+        let result = migrate_agent(agent);
+        db::set_target_migration_error(
+            &format!("agent:{}", agent.id()),
+            result.as_ref().err().map(String::as_str).unwrap_or(""),
+        )?;
+        if let Err(error) = result {
             errors.push(format!("{}：{error}", agent.id()));
         }
     }
     // Persist only human-readable failures, never parsed settings or credentials.
-    db::set_binding_migration_error(&errors.join("；"))?;
+    db::set_binding_migration_error("")?;
     if errors.is_empty() {
         Ok(())
     } else {
@@ -1071,6 +1202,229 @@ mod tests {
         assert!(db::load_agent_provider_bindings("a").unwrap().is_empty());
     }
     #[test]
+    fn all_agents_unbind_missing_configs_and_removed_entries() {
+        let home = Home::new();
+        let _guard = lock().unwrap();
+        for (agent, path, binary) in [
+            ("opencode", ".config/opencode/opencode.json", "opencode"),
+            ("pi", ".pi/agent/models.json", "pi"),
+            ("oh-my-pi", ".omp/agent/models.yml", "omp"),
+            ("omo", ".omo/agent/models.json", "omo"),
+        ] {
+            for installed in [true, false] {
+                if !installed {
+                    let name = if cfg!(windows) {
+                        format!("{binary}.exe")
+                    } else {
+                        binary.into()
+                    };
+                    std::fs::remove_file(home.path.join("bin").join(name)).unwrap();
+                }
+                db::upsert_agent_provider_binding(ROUTE_ID, agent, "router").unwrap();
+                db::mark_provider_sync(ROUTE_ID, false).unwrap();
+                assert!(
+                    run_source(ROUTE_ID).unwrap().iter().all(|r| r.ok),
+                    "{agent}"
+                );
+                assert!(db::agent_target_source(agent, "router").unwrap().is_none());
+                assert!(!home.path.join(path).exists());
+                let original = json!({"providers":{"other":{}}});
+                home.write(path, original.clone());
+                db::upsert_agent_provider_binding(ROUTE_ID, agent, "router").unwrap();
+                reconcile_agent_bindings().unwrap();
+                assert!(db::agent_target_source(agent, "router").unwrap().is_none());
+                assert_eq!(home.read(path), original);
+                std::fs::remove_file(home.path.join(path)).unwrap();
+            }
+        }
+    }
+    #[test]
+    fn all_agents_pause_intents_and_explicit_save_resumes_them() {
+        let home = Home::new();
+        ai_provider::upsert_provider(payload("source", &["one"])).unwrap();
+        for (agent, path) in [
+            (ModelConfigAgent::Opencode, ".config/opencode/opencode.json"),
+            (ModelConfigAgent::Pi, ".pi/agent/models.json"),
+            (ModelConfigAgent::OhMyPi, ".omp/agent/models.yml"),
+            (ModelConfigAgent::Omo, ".omo/agent/models.json"),
+        ] {
+            home.write(path, json!({"providers":[]}));
+            let safe = if agent == ModelConfigAgent::Opencode {
+                json!({"id":"local","package":"aisdk:@ai-sdk/openai"})
+            } else {
+                json!({"id":"local","api":"openai-completions"})
+            };
+            {
+                let _guard = lock().unwrap();
+                db::begin_binding_intent("source", agent.id(), "local", "local", &safe.to_string())
+                    .unwrap();
+                assert!(
+                    run_source("source").unwrap().iter().any(|r| !r.ok),
+                    "{}",
+                    agent.id()
+                );
+                assert!(db::paused_provider_bindings()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.agent == agent.id()));
+                assert!(run_pending().unwrap().is_empty());
+            }
+            home.write(path, json!({"providers":{}}));
+            let result = save_agent_provider(
+                agent,
+                serde_json::from_value(safe).unwrap(),
+                Some("source".into()),
+            )
+            .unwrap();
+            assert!(
+                result.ok && !result.message.contains("失败"),
+                "{}",
+                result.message
+            );
+            assert!(db::binding_intents("source").unwrap().is_empty());
+            assert!(db::paused_provider_bindings().unwrap().is_empty());
+            assert!(agent_sync_view(agent)
+                .unwrap()
+                .providers
+                .iter()
+                .any(|p| p.id == "local" && !p.models.is_empty()));
+            db::clear_agent_target_binding(agent.id(), "local").unwrap();
+        }
+    }
+    #[test]
+    fn migration_routes_bound_errors_to_pause_and_keeps_unbound_errors_separate() {
+        let home = Home::new();
+        ai_provider::upsert_provider(payload("source", &["one"])).unwrap();
+        home.write(".pi/agent/models.json", json!({"providers":[]}));
+        home.write(".omo/agent/models.json", json!({"providers":[]}));
+        db::upsert_agent_provider_binding("source", "omo", "router").unwrap();
+        let _guard = lock().unwrap();
+        assert!(migrate_bindings().is_err());
+        let errors = db::target_migration_errors().unwrap();
+        assert!(errors.iter().any(|(t, _)| t == "agent:pi"));
+        assert!(errors.iter().all(|(t, _)| t != "agent:omo"));
+        assert!(db::paused_provider_bindings()
+            .unwrap()
+            .iter()
+            .any(|p| p.agent == "omo"));
+        db::clear_agent_target_binding("omo", "router").unwrap();
+        assert!(migrate_bindings().is_err());
+        assert!(db::paused_provider_bindings().unwrap().is_empty());
+        assert!(db::target_migration_errors()
+            .unwrap()
+            .iter()
+            .all(|(t, _)| t != "agent:omo"));
+        assert!(db::target_migration_errors()
+            .unwrap()
+            .iter()
+            .any(|(t, _)| t == "agent:pi"));
+    }
+    #[test]
+    fn missing_agent_config_clears_route_binding_and_stale_errors() {
+        let home = Home::new();
+        db::upsert_agent_provider_binding(ROUTE_ID, "omo", "router").unwrap();
+        db::mark_provider_sync(ROUTE_ID, false).unwrap();
+        db::record_sync_file(
+            ROUTE_ID,
+            "omo/router",
+            "missing.json",
+            &Err("old error".into()),
+        )
+        .unwrap();
+        let _guard = lock().unwrap();
+        let results = run_source(ROUTE_ID).unwrap();
+        assert!(results.iter().all(|r| r.ok));
+        assert!(db::agent_target_source("omo", "router").unwrap().is_none());
+        assert!(db::failed_sync_files().unwrap().is_empty());
+        assert!(!home.path.join(".omo").exists());
+        assert!(db::provider_sync_states()
+            .unwrap()
+            .iter()
+            .all(|(_, _, pending, error)| !pending && error.is_empty()));
+    }
+    #[test]
+    fn removed_provider_is_unbound_without_changing_other_entries() {
+        let home = Home::new();
+        ai_provider::upsert_provider(payload("source", &["one"])).unwrap();
+        let original = json!({"providers":{"other":{"api":"openai-completions","models":[]}}});
+        home.write(".pi/agent/models.json", original.clone());
+        db::upsert_agent_provider_binding("source", "pi", "gone").unwrap();
+        let _guard = lock().unwrap();
+        reconcile_agent_bindings().unwrap();
+        assert!(db::agent_target_source("pi", "gone").unwrap().is_none());
+        assert_eq!(home.read(".pi/agent/models.json"), original);
+        assert!(db::get_ai_provider_row("source").unwrap().is_some());
+    }
+    #[test]
+    fn uninstalled_agent_does_not_recreate_config_from_binding_intent() {
+        let home = Home::new();
+        ai_provider::upsert_provider(payload("source", &["one"])).unwrap();
+        db::begin_binding_intent(
+            "source",
+            "omo",
+            "router",
+            "router",
+            &json!({"id":"router","api":"openai-completions"}).to_string(),
+        )
+        .unwrap();
+        let binary = if cfg!(windows) { "omo.exe" } else { "omo" };
+        std::fs::remove_file(home.path.join("bin").join(binary)).unwrap();
+        let _guard = lock().unwrap();
+        assert!(run_source("source").unwrap().iter().all(|r| r.ok));
+        assert!(db::binding_intents("source").unwrap().is_empty());
+        assert!(db::agent_target_source("omo", "router").unwrap().is_none());
+        assert!(!home.path.join(".omo").exists());
+    }
+    #[test]
+    fn unreadable_config_is_not_treated_as_missing_and_unbind_clears_pause() {
+        let home = Home::new();
+        ai_provider::upsert_provider(payload("source", &["one"])).unwrap();
+        std::fs::create_dir_all(home.path.join(".omo/agent/models.json")).unwrap();
+        db::upsert_agent_provider_binding("source", "omo", "router").unwrap();
+        let _guard = lock().unwrap();
+        assert!(run_source("source").unwrap().iter().any(|r| !r.ok));
+        assert!(db::agent_target_source("omo", "router").unwrap().is_some());
+        assert_eq!(db::paused_provider_bindings().unwrap().len(), 1);
+        db::clear_agent_target_binding("omo", "router").unwrap();
+        assert!(db::paused_provider_bindings().unwrap().is_empty());
+        assert!(db::failed_sync_files().unwrap().is_empty());
+        assert!(run_source("source").unwrap().iter().all(|r| r.ok));
+    }
+    #[test]
+    fn damaged_config_pauses_until_manual_retry_and_preserves_healthy_bindings() {
+        let home = Home::new();
+        ai_provider::upsert_provider(payload("source", &["one"])).unwrap();
+        home.write(".omo/agent/models.json", json!({"providers":[]}));
+        home.write(
+            ".pi/agent/models.json",
+            json!({"providers":{"local":{"api":"openai-completions","models":[]}}}),
+        );
+        db::upsert_agent_provider_binding("source", "omo", "router").unwrap();
+        db::upsert_agent_provider_binding("source", "pi", "local").unwrap();
+        let _guard = lock().unwrap();
+        assert!(run_source("source").unwrap().iter().any(|r| !r.ok));
+        assert!(db::agent_target_source("omo", "router").unwrap().is_some());
+        assert_eq!(db::paused_provider_bindings().unwrap().len(), 1);
+        assert!(run_pending().unwrap().is_empty());
+        assert_eq!(
+            home.read(".pi/agent/models.json")
+                .pointer("/providers/local/models/0/id"),
+            Some(&json!("one"))
+        );
+        home.write(
+            ".omo/agent/models.json",
+            json!({"providers":{"router":{"api":"openai-completions","models":[]}}}),
+        );
+        db::resume_provider_bindings().unwrap();
+        assert!(run_source("source").unwrap().iter().all(|r| r.ok));
+        assert!(db::paused_provider_bindings().unwrap().is_empty());
+        assert_eq!(
+            home.read(".omo/agent/models.json")
+                .pointer("/providers/router/models/0/id"),
+            Some(&json!("one"))
+        );
+    }
+    #[test]
     fn deletion_and_failed_config_retry_are_persistent() {
         let home = Home::new();
         ai_provider::upsert_provider(payload("a", &["one"])).unwrap();
@@ -1178,6 +1532,9 @@ mod tests {
         assert!(run_source("source").unwrap().iter().any(|r| !r.ok));
         assert_eq!(db::binding_intents("source").unwrap().len(), 1);
         std::fs::remove_dir(home.path.join(".pi/agent/models.json")).unwrap();
+        assert_eq!(db::paused_provider_bindings().unwrap().len(), 1);
+        assert!(run_pending().unwrap().is_empty());
+        db::resume_provider_bindings().unwrap();
         assert!(run_source("source").unwrap().iter().all(|r| r.ok));
         assert!(db::binding_intents("source").unwrap().is_empty());
     }
@@ -1214,7 +1571,10 @@ mod tests {
                 .as_deref(),
             Some("source")
         );
-        assert!(!db::binding_migration_error().unwrap().is_empty());
+        assert!(db::target_migration_errors()
+            .unwrap()
+            .iter()
+            .any(|(target, _)| target == "agent:pi"));
         assert_eq!(
             std::fs::read_to_string(home.path.join(".pi/agent/models.json")).unwrap(),
             "broken"

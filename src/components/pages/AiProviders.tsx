@@ -145,6 +145,9 @@ export default function AiProviders() {
     Array<{ target: string; ok: boolean; message: string }>
   >([]);
   const [syncRetrying, setSyncRetrying] = useState(false);
+  const [pausedBindings, setPausedBindings] = useState<
+    Array<{ sourceId: string; agent: string; target: string; message: string }>
+  >([]);
   const [deleteImpact, setDeleteImpact] = useState<string[] | null>(null);
   const [deleteImpactError, setDeleteImpactError] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
@@ -231,6 +234,8 @@ export default function AiProviders() {
         "get_provider_sync_status",
       );
       if (current()) setSyncStatus(status);
+      const paused = await invoke<typeof pausedBindings>("get_paused_provider_bindings");
+      if (current()) setPausedBindings(paused);
     } catch (err) {
       if (current())
         setStatusMsg(`加载供应商失败：${err instanceof Error ? err.message : String(err)}`);
@@ -764,9 +769,42 @@ export default function AiProviders() {
       </div>
       <div className="content-body">
         <Toast message={statusMsg} />
-        {syncStatus.length > 0 && (
-          <div className="form-error" style={{ overflowWrap: "anywhere" }}>
-            <strong>部分配置等待同步或清理</strong>
+        {(syncStatus.length > 0 || pausedBindings.length > 0) && (
+          <div
+            className={syncStatus.length > 0 ? "form-error" : "mcp-summary"}
+            style={{ overflowWrap: "anywhere" }}
+          >
+            <strong>
+              {pausedBindings.length > 0 ? "部分配置同步已暂停" : "部分配置等待同步或清理"}
+            </strong>
+            {pausedBindings.map((item) => (
+              <div key={`${item.agent}/${item.target}`}>
+                {item.agent}/{item.target}：{item.message}
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={syncRetrying}
+                  onClick={async () => {
+                    setSyncRetrying(true);
+                    try {
+                      const { invoke } = await import("@tauri-apps/api/core");
+                      await invoke("unbind_agent_provider", {
+                        agent: item.agent,
+                        providerId: item.target,
+                      });
+                      await loadProviders();
+                      setStatusMsg("已解除绑定");
+                    } catch (error) {
+                      setStatusMsg(`解绑失败：${String(error)}`);
+                    } finally {
+                      setSyncRetrying(false);
+                    }
+                  }}
+                >
+                  解除绑定
+                </button>
+              </div>
+            ))}
             {syncStatus.map((item) => (
               <div key={item.target}>
                 {item.target}：{item.message}

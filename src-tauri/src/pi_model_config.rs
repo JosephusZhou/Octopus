@@ -667,6 +667,9 @@ fn get_config_inner(
     }
 
     let (mut root, _) = load_models_root(&paths)?;
+    if !check_installation && root.get("providers").is_some_and(|p| !p.is_object()) {
+        return Err("供应商配置 providers 必须是对象".into());
+    }
     let mut warnings = Vec::new();
     if paths.yaml {
         warnings.push("当前配置为 YAML；保存后文件内注释会丢失。".to_string());
@@ -677,6 +680,9 @@ fn get_config_inner(
         match migrate_omp_legacy_auth(&paths, &mut root) {
             Ok(_) => auth = load_auth_file(&paths.auth).unwrap_or_default(),
             Err(e) => {
+                if !check_installation {
+                    return Err(e);
+                }
                 warnings.push(format!("旧版 auth.json 迁移失败：{e}"));
                 migration_failed = true;
             }
