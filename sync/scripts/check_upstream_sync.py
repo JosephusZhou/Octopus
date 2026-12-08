@@ -80,6 +80,7 @@ def check_path(
     last_verified_short: str,
     last_verified_date: str,
     github_token: str | None,
+    sync_exclusion: dict[str, str] | None = None,
 ) -> PathStatus:
     commits = fetch_upstream_commits(github_token, upstream_path)
     if not commits:
@@ -109,6 +110,12 @@ def check_path(
         upstream_short
     ):
         status, note = "ok", "已对齐（短哈希匹配）"
+    elif (
+        sync_exclusion
+        and sync_exclusion.get("upstream_full_sha") == upstream_full
+        and (reason := sync_exclusion.get("reason", "").strip())
+    ):
+        status, note = "excluded", f"已审阅，决定不同步：{reason}"
     elif drift <= SLA_DAYS:
         status, note = "warning", f"上游 {drift}d 内有新 commit"
     else:
@@ -164,9 +171,10 @@ def main() -> int:
                 file.get("last_verified_short_sha", "?"),
                 file.get("last_verified_date", "?"),
                 github_token,
+                file.get("sync_exclusion"),
             )
             statuses.append(status)
-            icon = {"ok": "✓", "warning": "⚠", "error": "✗"}.get(
+            icon = {"ok": "✓", "excluded": "↷", "warning": "⚠", "error": "✗"}.get(
                 status.status, "?"
             )
             print(
@@ -185,9 +193,9 @@ def main() -> int:
             new_files.append(
                 {
                     **original,
-                    "last_verified_short_sha": status.upstream_short_sha,
-                    "last_verified_full_sha": status.upstream_full_sha,
-                    "last_verified_date": status.upstream_date,
+                    "upstream_short_sha": status.upstream_short_sha,
+                    "upstream_full_sha": status.upstream_full_sha,
+                    "upstream_date": status.upstream_date,
                     "drift_days": status.drift_days,
                     "status": status.status,
                 }

@@ -109,7 +109,11 @@
           "last_verified_short_sha": "5b8e382",
           "last_verified_full_sha": "5b8e3821b1fe942ff24e7d7324270d8730792d6b",
           "last_verified_date": "2026-09-11",
-          "last_verified_note": "已对齐 5b8e382：system 块中以 x-anthropic-billing-header: 开头的文本跳过混淆（保护 CCH 签名）；Matches/ObfuscateText 为导出 API 形态，本地内部实现等效"
+          "last_verified_note": "已对齐 5b8e382：system 块中以 x-anthropic-billing-header: 开头的文本跳过混淆（保护 CCH 签名）；Matches/ObfuscateText 为导出 API 形态，本地内部实现等效",
+          "sync_exclusion": {
+            "upstream_full_sha": "b4fdfdece37024e530eb4ecf0315f77fceabcb62",
+            "reason": "不引入用户可配置的字面替换（9a7e1e6）和 RE2 正则替换（905e70c），Octopus 保留现有敏感词处理方式。该上游文件截至 b4fdfde 的其余改动为 Go 库迁移。"
+          }
         },
         {
           "local_path": "cloaking/tool_remap.rs",
