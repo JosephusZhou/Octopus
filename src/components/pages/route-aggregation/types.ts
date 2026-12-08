@@ -128,7 +128,7 @@ export const DEFAULT_CONFIG: RouteAggregationConfig = {
   streamIdleTimeout: 120,
   nonStreamTotalTimeout: 600,
   cloakingMode: "auto",
-  claudeCodeVersion: "2.1.63",
+  claudeCodeVersion: "2.1.321",
   codexVersion: "0.154.0",
   apiKeys: [],
   autoStart: false,

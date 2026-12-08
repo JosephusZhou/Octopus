@@ -36,6 +36,23 @@ pub fn apply_cloaking(
     // 1. Inject Codex client headers
     let session_id = uuid::Uuid::new_v4().to_string();
     codex_headers::inject_codex_headers(&mut headers, &config.codex_version, None, &session_id);
+    for name in [
+        "x-codex-beta-features",
+        "version",
+        "x-codex-turn-metadata",
+        "x-codex-turn-state",
+        "x-codex-window-id",
+        "thread-id",
+        "x-codex-exclude",
+        "x-codex-exclude-stream-fields",
+        "x-openai-internal-codex-responses-lite",
+    ] {
+        for value in client_headers.get_all(name) {
+            if value.to_str().is_ok_and(|value| !value.trim().is_empty()) {
+                headers.append(name, value.clone());
+            }
+        }
+    }
     header_scrub::scrub_proxy_headers(&mut headers);
 
     // 2. Identity confusion — replace identifiers to prevent multi-account correlation
@@ -151,5 +168,29 @@ mod passthrough_tests {
 
         assert_eq!(out_headers.get("originator").unwrap(), "codex-tui");
         assert!(out_headers.get("session-id").is_some());
+    }
+
+    #[test]
+    fn cloaking_preserves_multiple_exclude_values_and_turn_headers() {
+        let mut client = HeaderMap::new();
+        client.append("x-codex-exclude", hv("a"));
+        client.append("x-codex-exclude", hv(" "));
+        client.append("x-codex-exclude", hv("b"));
+        client.insert("x-codex-turn-state", hv("state"));
+        client.insert("thread-id", hv("thread"));
+        let (_, headers) = apply_cloaking(
+            &serde_json::json!({"model": "gpt-5"}),
+            &client,
+            &RouteAggregationConfig::default(),
+        )
+        .unwrap();
+        let excludes: Vec<_> = headers
+            .get_all("x-codex-exclude")
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .collect();
+        assert_eq!(excludes, ["a", "b"]);
+        assert_eq!(headers["x-codex-turn-state"], "state");
+        assert_eq!(headers["thread-id"], "thread");
     }
 }

@@ -15,7 +15,9 @@ const CCH_SEED: u64 = 0x4D659218E32A3268;
 /// Generate the billing value without the outer header name.
 pub fn generate_billing_header(version: &str, message_text: &str) -> String {
     let fingerprint = compute_fingerprint(message_text, version);
-    format!("cc_version={version}.{fingerprint}; cc_entrypoint=cli; cch=00000;")
+    format!(
+        "cc_version={version}.{fingerprint}; cc_entrypoint=cli; cch=00000; cc_turn_origin=human;"
+    )
 }
 
 fn compute_fingerprint(message_text: &str, version: &str) -> String {

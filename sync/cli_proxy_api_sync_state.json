@@ -1,12 +1,15 @@
 {
   "schema_version": 6,
-  "last_checked_at": "2026-10-15T00:00:00+00:00",
+  "last_checked_at": "2026-12-08T00:00:00+00:00",
+  "reviewed_upstream_head": "4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2",
+  "review_report": "sync/reviews/2026-12-08.md",
   "sla_days": 14,
   "upstream_repo": "router-for-me/CLIProxyAPI",
   "schema_note": "v6: 路由聚合维护三种协议、四个同协议入口；Claude Code / Codex CLI 在边界内执行 cloaking，client_fingerprint_anchors 跟踪客户端行为与对应 upstream 提交哈希。",
   "local_cloaking_status": {
     "status": "implemented_and_tested",
-    "verified_at": "2026-10-14",
+    "review_note": "2026-12-08 已核对上游 4b6f627d，并同步适用的 2.1.321 指纹、缓存、advisor 和 Codex 头修复；完整差异见 review_report。以下 known_local_difference 为历史补充，逐文件锚点仍表示旧的完整对齐基线，不表示本轮所有上游行为已完整移植。",
+    "verified_at": "2026-12-08",
     "scope": [
       "Claude Messages 请求头、设备 profile、system relocation、billing/CCH、user_id、工具名映射、敏感词、cache/context 策略",
       "count_tokens 请求路径与 system relocation",
@@ -57,7 +60,7 @@
       "id": "claude_code_fingerprint",
       "label": "Claude Code 客户端指纹",
       "config_version_field": "claude_code_version",
-      "current_version": "2.1.258",
+      "current_version": "2.1.321",
       "notes": "claude_code_version 变化时必须 review cloaking/claude_*.rs、obfuscate.rs、tool_remap.rs 和 header_scrub.rs；CLIProxyAPI 侧的 internal/runtime/executor/ 每次 Claude Code 发布新版本（通常 1-2 周）会有 commit 改动。",
       "files": [
         {

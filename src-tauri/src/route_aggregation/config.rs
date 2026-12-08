@@ -22,7 +22,10 @@ pub struct RouteAggregationConfig {
     pub non_stream_total_timeout: u64,
     #[serde(default)]
     pub cloaking_mode: super::CloakingMode,
-    #[serde(default = "default_claude_code_version")]
+    #[serde(
+        default = "default_claude_code_version",
+        deserialize_with = "deserialize_claude_code_version"
+    )]
     pub claude_code_version: String,
     #[serde(default = "default_codex_version")]
     pub codex_version: String,
@@ -81,7 +84,19 @@ fn default_non_stream_total_timeout() -> u64 {
 }
 
 fn default_claude_code_version() -> String {
-    "2.1.258".to_string()
+    "2.1.321".to_string()
+}
+
+fn deserialize_claude_code_version<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let version = String::deserialize(deserializer)?;
+    // 默认值曾随配置一起落盘，单改 serde default 不会更新存量配置。
+    Ok(match version.as_str() {
+        "2.1.63" | "2.1.258" => default_claude_code_version(),
+        _ => version,
+    })
 }
 
 fn default_codex_version() -> String {
@@ -162,4 +177,44 @@ pub fn normalize_config(
         config.max_retries = 10;
     }
     Ok(config)
+}
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::RouteAggregationConfig;
+    use crate::route_aggregation::cloaking::{claude_billing, claude_headers};
+    use axum::http::HeaderMap;
+
+    #[test]
+    fn saved_defaults_upgrade_to_one_consistent_fingerprint() {
+        for saved in ["2.1.63", "2.1.258", "2.1.321"] {
+            let config: RouteAggregationConfig =
+                serde_json::from_value(serde_json::json!({"claudeCodeVersion": saved})).unwrap();
+            assert_eq!(config.claude_code_version, "2.1.321");
+            let mut headers = HeaderMap::new();
+            claude_headers::inject_claude_headers(
+                &mut headers,
+                &config.claude_code_version,
+                "session",
+            );
+            assert_eq!(headers["user-agent"], "claude-cli/2.1.321 (external, cli)");
+            assert_eq!(headers["x-stainless-package-version"], "0.128.0");
+            assert_eq!(headers["x-stainless-runtime-version"], "v26.12.1");
+            assert!(
+                claude_billing::generate_billing_header(&config.claude_code_version, "hello")
+                    .starts_with("cc_version=2.1.321.")
+            );
+        }
+    }
+
+    #[test]
+    fn custom_version_survives_saved_config_round_trip() {
+        for version in ["2.1.237", "2.1.353"] {
+            let config: RouteAggregationConfig =
+                serde_json::from_value(serde_json::json!({"claudeCodeVersion": version})).unwrap();
+            assert_eq!(config.claude_code_version, version);
+            let saved = serde_json::to_value(config).unwrap();
+            assert_eq!(saved["claudeCodeVersion"], version);
+        }
+    }
 }

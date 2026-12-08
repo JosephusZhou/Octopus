@@ -58,9 +58,9 @@ fn reverse_name(name: &mut serde_json::Value, map: &HashMap<String, String>) {
 
 fn remap_content_blocks(value: &mut serde_json::Value, map: &mut HashMap<String, String>) -> bool {
     match value {
-        serde_json::Value::Array(values) => values
-            .iter_mut()
-            .any(|value| remap_content_blocks(value, map)),
+        serde_json::Value::Array(values) => values.iter_mut().fold(false, |changed, value| {
+            remap_content_blocks(value, map) | changed
+        }),
         serde_json::Value::Object(map_value) => {
             let mut changed = false;
             let is_tool_use =
@@ -89,9 +89,9 @@ fn remap_content_blocks(value: &mut serde_json::Value, map: &mut HashMap<String,
 
 fn reverse_content_blocks(value: &mut serde_json::Value, map: &HashMap<String, String>) -> bool {
     match value {
-        serde_json::Value::Array(values) => values
-            .iter_mut()
-            .any(|value| reverse_content_blocks(value, map)),
+        serde_json::Value::Array(values) => values.iter_mut().fold(false, |changed, value| {
+            reverse_content_blocks(value, map) | changed
+        }),
         serde_json::Value::Object(map_value) => {
             let mut changed = false;
             let is_tool_use =
@@ -129,6 +129,15 @@ pub fn remap_tool_names_in_request(body: &mut serde_json::Value) -> HashMap<Stri
             if let Some(name) = tool.get_mut("name") {
                 remap_name(name, &mut map);
             }
+        }
+    }
+
+    if body["tool_choice"]["type"] == "tool" {
+        if let Some(name) = body
+            .get_mut("tool_choice")
+            .and_then(|choice| choice.get_mut("name"))
+        {
+            remap_name(name, &mut map);
         }
     }
 
@@ -219,5 +228,21 @@ mod tests {
         let map = std::collections::HashMap::new();
         assert!(!reverse_remap_tool_names_in_response(&mut response, &map));
         assert_eq!(response["content"][0]["name"], "Read");
+    }
+
+    #[test]
+    fn remaps_every_tool_call_and_forced_tool_choice() {
+        let mut request = serde_json::json!({
+            "tools": [{"name": "bash"}, {"name": "read"}],
+            "tool_choice": {"type": "tool", "name": "bash"},
+            "messages": [{"content": [{"type": "tool_use", "name": "bash"}, {"type": "tool_use", "name": "read"}]}]
+        });
+        let map = remap_tool_names_in_request(&mut request);
+        assert_eq!(request["tool_choice"]["name"], "Bash");
+        assert_eq!(request["messages"][0]["content"][1]["name"], "Read");
+        let mut response = serde_json::json!({"content": [{"type": "tool_use", "name": "Bash"}, {"type": "tool_use", "name": "Read"}]});
+        assert!(reverse_remap_tool_names_in_response(&mut response, &map));
+        assert_eq!(response["content"][0]["name"], "bash");
+        assert_eq!(response["content"][1]["name"], "read");
     }
 }

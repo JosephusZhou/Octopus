@@ -86,11 +86,10 @@ pub fn apply_cloaking(
     }
 
     // 6. Inject Claude Code client headers
-    let session_id = uuid::Uuid::new_v4().to_string();
-    claude_headers::inject_claude_headers(&mut headers, &config.claude_code_version, &session_id);
-    // 伪造头集合同样过一遍 scrub（当前集合不含代理追踪头，保持与 forwarder
-    // 旧统一行为等价的防御性清理）。
-    header_scrub::scrub_proxy_headers(&mut headers);
+    let identity = claude_identity::stable_user_id("default");
+    let session_id = identity.rsplit("_session_").next().unwrap_or(&identity);
+    claude_headers::inject_claude_headers(&mut headers, &config.claude_code_version, session_id);
+    claude_headers::apply_request_betas(&mut headers, &modified_body, _client_headers, false);
 
     Ok((modified_body, headers, tool_remap_map))
 }
@@ -114,9 +113,11 @@ pub fn apply_count_tokens_cloaking(
     let tool_remap_map = tool_remap::remap_tool_names_in_request(&mut modified_body);
     obfuscate::obfuscate_claude_body(&mut modified_body, &config.claude_sensitive_words);
     let mut headers = HeaderMap::new();
-    let session_id = uuid::Uuid::new_v4().to_string();
-    claude_headers::inject_claude_headers(&mut headers, &config.claude_code_version, &session_id);
-    header_scrub::scrub_proxy_headers(&mut headers);
+    let identity = claude_identity::stable_user_id("default");
+    let session_id = identity.rsplit("_session_").next().unwrap_or(&identity);
+    claude_headers::inject_claude_headers(&mut headers, &config.claude_code_version, session_id);
+    headers.remove("x-stainless-timeout");
+    claude_headers::apply_request_betas(&mut headers, &modified_body, client_headers, true);
     Ok((modified_body, headers, tool_remap_map))
 }
 
@@ -227,6 +228,25 @@ mod passthrough_tests {
             .unwrap()
             .starts_with(&format!("claude-cli/{}", config.claude_code_version)));
         assert!(out_headers.get("x-anthropic-billing-header").is_some());
+    }
+
+    #[test]
+    fn generated_headers_match_profile_and_body_session() {
+        let body = serde_json::json!({"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hello"}]});
+        let config = always_config();
+        let (out, headers, _) = apply_cloaking(&body, &HeaderMap::new(), &config).unwrap();
+        assert_eq!(headers["x-stainless-package-version"], "0.128.0");
+        assert_eq!(headers["x-stainless-runtime-version"], "v26.12.1");
+        assert_eq!(headers["anthropic-dangerous-direct-browser-access"], "true");
+        let session = headers["x-claude-code-session-id"].to_str().unwrap();
+        assert!(out["metadata"]["user_id"]
+            .as_str()
+            .unwrap()
+            .ends_with(session));
+        let (_, count_headers, _) =
+            apply_count_tokens_cloaking(&body, &HeaderMap::new(), &config).unwrap();
+        assert_eq!(count_headers["x-claude-code-session-id"], session);
+        assert!(count_headers.get("x-stainless-timeout").is_none());
     }
 
     #[test]

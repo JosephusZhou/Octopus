@@ -8,9 +8,9 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const DEFAULT_CLAUDE_VERSION: &str = "2.1.258";
-const DEFAULT_PACKAGE_VERSION: &str = "0.112.1";
-const DEFAULT_RUNTIME_VERSION: &str = "v26.3.0";
+const DEFAULT_CLAUDE_VERSION: &str = "2.1.321";
+const DEFAULT_PACKAGE_VERSION: &str = "0.128.0";
+const DEFAULT_RUNTIME_VERSION: &str = "v26.12.1";
 const DEFAULT_OS: &str = "MacOS";
 const DEFAULT_ARCH: &str = "arm64";
 const PROFILE_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -70,10 +70,21 @@ impl Default for DeviceProfile {
 
 impl DeviceProfile {
     pub fn for_version(version: ClaudeCliVersion) -> Self {
+        let legacy = version < ClaudeCliVersion::new(2, 1, 321);
         Self {
             user_agent: format!("claude-cli/{} (external, cli)", version.as_string()),
-            package_version: DEFAULT_PACKAGE_VERSION.to_string(),
-            runtime_version: DEFAULT_RUNTIME_VERSION.to_string(),
+            package_version: if legacy {
+                "0.112.1"
+            } else {
+                DEFAULT_PACKAGE_VERSION
+            }
+            .to_string(),
+            runtime_version: if legacy {
+                "v26.3.0"
+            } else {
+                DEFAULT_RUNTIME_VERSION
+            }
+            .to_string(),
             os: DEFAULT_OS.to_string(),
             arch: DEFAULT_ARCH.to_string(),
             version,
@@ -215,5 +226,16 @@ mod tests {
         assert_ne!(first.version, second.version);
         assert_eq!(first.user_agent, "claude-cli/2.1.258 (external, cli)");
         assert_eq!(second.user_agent, "claude-cli/2.1.259 (external, cli)");
+    }
+
+    #[test]
+    fn custom_old_versions_retain_legacy_sdk_baseline() {
+        let old = get_stable_profile_for_scope("custom", "2.1.237");
+        assert_eq!(old.user_agent, "claude-cli/2.1.237 (external, cli)");
+        assert_eq!(old.package_version, "0.112.1");
+        assert_eq!(old.runtime_version, "v26.3.0");
+        let current = get_stable_profile_for_scope("custom", "2.1.321");
+        assert_eq!(current.package_version, "0.128.0");
+        assert_eq!(current.runtime_version, "v26.12.1");
     }
 }

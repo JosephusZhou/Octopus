@@ -57,6 +57,34 @@ pub fn uses_legacy_system_reminder_model(body: &Value) -> bool {
     LEGACY_MODELS.contains(&model_name(body).as_str())
 }
 
+fn has_advisor_history(value: &Value) -> bool {
+    match value {
+        Value::Array(values) => values.iter().any(has_advisor_history),
+        Value::Object(object) => {
+            matches!(
+                object.get("type").and_then(Value::as_str),
+                Some("advisor_tool_result" | "advisor_redacted_result")
+            ) || (object.get("type").and_then(Value::as_str) == Some("server_tool_use")
+                && object.get("name").and_then(Value::as_str) == Some("advisor"))
+                || object.get("content").is_some_and(has_advisor_history)
+        }
+        _ => false,
+    }
+}
+
+fn uses_advisor(body: &Value) -> bool {
+    body.get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| {
+            tools.iter().any(|tool| {
+                tool.get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| kind.starts_with("advisor"))
+            })
+        })
+        || body.get("messages").is_some_and(has_advisor_history)
+}
+
 fn collect_system_texts(system: Option<&Value>) -> Result<Vec<String>, String> {
     let Some(system) = system else {
         return Ok(Vec::new());
@@ -205,7 +233,11 @@ fn inject_current_date(messages: &mut [Value]) {
         Value::String(existing) => {
             *content = Value::Array(vec![
                 text_block(date_text),
-                cached_text_block(existing.clone()),
+                if existing.trim().is_empty() {
+                    text_block(existing.clone())
+                } else {
+                    cached_text_block(existing.clone())
+                },
             ])
         }
         Value::Array(blocks) => {
@@ -218,15 +250,26 @@ fn inject_current_date(messages: &mut [Value]) {
             });
             if let Some(block) = blocks.iter_mut().find(|block| {
                 block.get("type").and_then(Value::as_str) == Some("text")
+                    && block
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| !text.trim().is_empty())
                     && !block
                         .get("text")
                         .and_then(Value::as_str)
                         .map(|text| text.starts_with("<system-reminder>"))
                         .unwrap_or(false)
             }) {
-                let mut cache = Map::new();
-                cache.insert("type".into(), Value::String("ephemeral".into()));
-                block["cache_control"] = Value::Object(cache);
+                if block
+                    .get("cache_control")
+                    .and_then(|cache| cache.get("type"))
+                    .and_then(Value::as_str)
+                    != Some("ephemeral")
+                {
+                    let mut cache = Map::new();
+                    cache.insert("type".into(), Value::String("ephemeral".into()));
+                    block["cache_control"] = Value::Object(cache);
+                }
             }
             // Anthropic 要求 assistant tool_use 之后的 user 消息以 tool_result 块
             // 开头，因此提醒块要放在它们后面；其它内容形态保持原生首块位置。
@@ -261,7 +304,12 @@ pub fn apply_system_policy(
         cached_text_block(CLAUDE_CODE_AGENT_IDENTIFIER)
     ]);
     if !strict_mode && !forwarded.is_empty() {
-        if uses_legacy_system_reminder_model(body) {
+        if uses_advisor(body) {
+            body["system"]
+                .as_array_mut()
+                .unwrap()
+                .extend(forwarded.iter().map(text_block));
+        } else if uses_legacy_system_reminder_model(body) {
             prepend_legacy_reminders(&mut messages, &forwarded);
         } else {
             insert_modern_system_turns(&mut messages, &forwarded);
@@ -272,9 +320,13 @@ pub fn apply_system_policy(
     Ok(())
 }
 
-/// `count_tokens` uses the measured minimal shape and must not receive a new top-level system array.
+/// `count_tokens` omits injected identity blocks but retains caller system for advisor requests.
 pub fn relocate_for_count_tokens(body: &mut Value, strict_mode: bool) -> Result<(), String> {
     let forwarded = collect_system_texts(body.get("system"))?;
+    if !strict_mode && !forwarded.is_empty() && uses_advisor(body) {
+        body["system"] = Value::Array(forwarded.iter().map(text_block).collect());
+        return Ok(());
+    }
     body.as_object_mut()
         .ok_or_else(|| "invalid_request_error: request body must be an object".to_string())?
         .remove("system");
@@ -347,5 +399,36 @@ mod tests {
         let mut body = json!({"messages": [{"role": "user", "content": "Hello"}], "system": [{"type": "image", "source": {}}]});
         let error = apply_system_policy(&mut body, false, "billing").unwrap_err();
         assert!(error.contains("system.0.type"));
+    }
+
+    #[test]
+    fn advisor_history_keeps_caller_system_at_top_level() {
+        let mut body = json!({"model": "claude-opus-5", "system": "rules", "messages": [
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": [{"type": "server_tool_use", "name": "advisor"}]}
+        ]});
+        apply_system_policy(&mut body, false, "billing").unwrap();
+        assert_eq!(body["system"][2]["text"], "rules");
+        assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn advisor_count_tokens_matches_inference_system_placement() {
+        for history in [false, true] {
+            let mut original = json!({"model": "claude-opus-5", "system": "rules", "messages": [{"role": "user", "content": "hello"}]});
+            if history {
+                original["messages"].as_array_mut().unwrap().push(json!({"role": "assistant", "content": [{"type": "server_tool_use", "name": "advisor"}]}));
+            } else {
+                original["tools"] = json!([{"type": "advisor_20260301", "name": "advisor"}]);
+            }
+            let mut inference = original.clone();
+            apply_system_policy(&mut inference, false, "billing").unwrap();
+            let mut counted = original.clone();
+            relocate_for_count_tokens(&mut counted, false).unwrap();
+            assert_eq!(counted["system"][0], inference["system"][2]);
+            assert_eq!(counted["messages"], original["messages"]);
+            relocate_for_count_tokens(&mut original, true).unwrap();
+            assert!(original.get("system").is_none());
+        }
     }
 }
