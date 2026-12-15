@@ -315,7 +315,11 @@ mod tests {
         assert!(!lib.join(".legacy").exists());
         let raw = fs::read_to_string(app.join("config.json")).unwrap();
         let root: Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(root["version"], serde_json::json!("0.7.2"));
+        // 升级完成后写回的是当前运行版本，别写死版本号（否则每次发版都要改用例）。
+        assert_eq!(
+            root["version"],
+            serde_json::json!(crate::config::current_version())
+        );
 
         match prev_home {
             Some(h) => std::env::set_var("HOME", h),
