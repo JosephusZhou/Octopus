@@ -121,6 +121,12 @@ fn resolve_settings_file(name: &str) -> Option<PathBuf> {
         }
         return Some(jsonc);
     }
+    if name == "minimax-code" {
+        // MCP 在 `~/.minimax/mcp.json`，主配置单独落在 `~/.minimax/config.yaml`。
+        return home_dir()
+            .ok()
+            .map(|h| h.join(".minimax").join("config.yaml"));
+    }
     None
 }
 
@@ -459,6 +465,45 @@ mod tests {
     }
 
     #[test]
+    fn minimax_code_opens_config_yaml_mcp_and_prompt() {
+        // 持 HOME 测试锁：home_dir 与 open_targets 都依赖 HOME 派生路径。
+        let _home_guard = crate::config::lock_home_for_test();
+        let home = dirs::home_dir().expect("home");
+        let targets = open_targets("minimax-code");
+        assert_eq!(
+            targets.mcp_file.as_deref(),
+            Some(
+                home.join(".minimax")
+                    .join("mcp.json")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+        assert_eq!(
+            targets.settings_file.as_deref(),
+            Some(
+                home.join(".minimax")
+                    .join("config.yaml")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+        assert_eq!(
+            targets.prompt_file.as_deref(),
+            Some(
+                home.join(".minimax")
+                    .join("AGENTS.md")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+        assert_eq!(
+            targets.config_dir.as_deref(),
+            Some(home.join(".minimax").to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
     fn unknown_manual_agent_has_no_mcp() {
         let targets = open_targets("my-custom-agent-xyz");
         assert!(targets.mcp_file.is_none());
@@ -524,5 +569,23 @@ mod tests {
         // 原子写的临时文件不残留。
         assert!(!home.path.join(".omo/agent/AGENTS.md.tmp").exists());
         assert!(!home.path.join(".omo/omo.jsonc").exists());
+    }
+
+    /// `~/.minimax` 不存在时：读取为空，首次保存自动创建目录与 `AGENTS.md`。
+    #[cfg(not(windows))]
+    #[test]
+    fn minimax_code_prompt_read_empty_then_write_creates_file() {
+        let home = TempHome::new();
+        assert!(!home.path.join(".minimax").exists());
+        assert_eq!(read_agent_prompt("minimax-code").unwrap(), "");
+
+        write_agent_prompt("minimax-code", "# MiniMax Code 全局提示词\n").unwrap();
+        let prompt = home.path.join(".minimax/AGENTS.md");
+        assert!(prompt.is_file());
+        assert_eq!(
+            read_agent_prompt("minimax-code").unwrap(),
+            "# MiniMax Code 全局提示词\n"
+        );
+        assert!(!home.path.join(".minimax/AGENTS.md.tmp").exists());
     }
 }

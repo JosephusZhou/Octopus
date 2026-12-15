@@ -751,11 +751,16 @@ pub(crate) fn apply_draft_to_file(
     dialect: Dialect,
     jsonc: bool,
     draft: &McpDraft,
+    preserve_unknown_fields: bool,
 ) -> Result<PathBuf, String> {
     let result = match dialect {
         Dialect::TomlMcpServers => apply_toml_mcp_servers(path, &draft.title, draft),
         Dialect::JsonMcpServers | Dialect::ClaudeJsonUser => {
-            apply_json_object_key(path, "mcpServers", &draft.title, draft, false, jsonc)
+            if preserve_unknown_fields {
+                apply_json_object_key_preserving(path, "mcpServers", &draft.title, draft)
+            } else {
+                apply_json_object_key(path, "mcpServers", &draft.title, draft, false, jsonc)
+            }
         }
         Dialect::JsonMcp => apply_json_object_key(path, "mcp", &draft.title, draft, true, jsonc),
         Dialect::JsonAntigravity => apply_antigravity(path, &draft.title, draft),
@@ -867,14 +872,20 @@ fn apply_one(agent: &str, title: &str, draft: &McpDraft) -> Result<PathBuf, OpEr
     let target = resolve_target(agent)?;
     match target.dialect {
         Dialect::TomlMcpServers => apply_toml_mcp_servers(&target.path, title, draft),
-        Dialect::JsonMcpServers => apply_json_object_key(
-            &target.path,
-            "mcpServers",
-            title,
-            draft,
-            false,
-            target.jsonc,
-        ),
+        Dialect::JsonMcpServers => {
+            if preserves_unknown_mcp_fields(agent) {
+                apply_json_object_key_preserving(&target.path, "mcpServers", title, draft)
+            } else {
+                apply_json_object_key(
+                    &target.path,
+                    "mcpServers",
+                    title,
+                    draft,
+                    false,
+                    target.jsonc,
+                )
+            }
+        }
         Dialect::JsonMcp => {
             apply_json_object_key(&target.path, "mcp", title, draft, true, target.jsonc)
         }
@@ -1294,6 +1305,41 @@ fn apply_json_object_key(
     let mut doc = read_json_value(path, jsonc)?;
     let map = map_mut(&mut doc, root_key)?;
     map.insert(title.to_string(), entry);
+    write_json_value(path, &doc)?;
+    Ok(path.to_path_buf())
+}
+
+/// 只有 MiniMax Code 的条目带 App 写入的扩展字段（`enabled` / `description` / `timeout` 等），
+/// 需要在同名写入时保留；其余 Agent 仍整条替换，行为不变。
+pub(crate) fn preserves_unknown_mcp_fields(agent: &str) -> bool {
+    agent == "minimax-code"
+}
+
+/// Octopus 管理的传输字段：同名条目合并写入时只更新这些键。
+const MANAGED_MCP_FIELDS: [&str; 6] = ["type", "command", "args", "env", "url", "headers"];
+
+/// 同名条目只更新管理字段、保留其余未知键；先清掉全部管理字段，
+/// 因此切换传输（如 http → stdio）后不适用的旧字段不会残留。
+fn apply_json_object_key_preserving(
+    path: &Path,
+    root_key: &str,
+    title: &str,
+    draft: &McpDraft,
+) -> Result<PathBuf, OpError> {
+    let mut doc = read_json_value(path, false)?;
+    let map = map_mut(&mut doc, root_key)?;
+    let mut entry = map
+        .get(title)
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    for field in MANAGED_MCP_FIELDS {
+        entry.remove(field);
+    }
+    if let Value::Object(managed) = ui_to_mcp_servers_entry(draft) {
+        entry.extend(managed);
+    }
+    map.insert(title.to_string(), Value::Object(entry));
     write_json_value(path, &doc)?;
     Ok(path.to_path_buf())
 }
@@ -2111,5 +2157,97 @@ mod tests {
             "{:?}",
             record.applied_agents
         );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn minimax_mcp_preserves_unknown_fields_and_removes_only_target() {
+        let home = TempHome::new("minimax-mcp-merge");
+        let mcp = home.path.join(".minimax/mcp.json");
+        fs::create_dir_all(mcp.parent().unwrap()).unwrap();
+        let seed = json!({
+            "mcpServers": {
+                "existing": {
+                    "type": "stdio",
+                    "command": "old",
+                    "args": ["old"],
+                    "enabled": false,
+                    "description": "user note",
+                    "timeout": 30
+                },
+                "remote": {
+                    "type": "http",
+                    "url": "https://old.example.com/mcp",
+                    "headers": { "X-Token": "keep-me" },
+                    "enabled": true
+                },
+                "other": { "type": "stdio", "command": "keep" }
+            },
+            "unrelated": { "keep": true }
+        });
+        fs::write(&mcp, serde_json::to_string_pretty(&seed).unwrap()).unwrap();
+
+        // 新增 stdio 条目
+        let r = apply_mcp_to_agents(&draft_stdio("fresh"), &["minimax-code".into()]);
+        assert!(r.all_ok, "{:?}", r.results);
+
+        // 更新已有条目：传输字段更新，enabled / description / timeout 保留
+        let mut updated = draft_stdio("existing");
+        updated.command = "new".into();
+        let r = apply_mcp_to_agents(&updated, &["minimax-code".into()]);
+        assert!(r.all_ok, "{:?}", r.results);
+
+        // http → stdio：旧 url / headers 清掉，未知键保留
+        let r = apply_mcp_to_agents(&draft_stdio("remote"), &["minimax-code".into()]);
+        assert!(r.all_ok, "{:?}", r.results);
+
+        let doc: Value = serde_json::from_str(&fs::read_to_string(&mcp).unwrap()).unwrap();
+        assert_eq!(doc["mcpServers"]["fresh"]["type"], "stdio");
+        assert_eq!(doc["mcpServers"]["fresh"]["command"], "echo");
+        assert_eq!(doc["mcpServers"]["fresh"]["args"][0], "hello");
+
+        let existing = &doc["mcpServers"]["existing"];
+        assert_eq!(existing["command"], "new");
+        assert_eq!(existing["enabled"], false);
+        assert_eq!(existing["description"], "user note");
+        assert_eq!(existing["timeout"], 30);
+
+        let remote = &doc["mcpServers"]["remote"];
+        assert_eq!(remote["type"], "stdio");
+        assert!(remote.get("url").is_none());
+        assert!(remote.get("headers").is_none());
+        assert_eq!(remote["enabled"], true);
+
+        assert_eq!(doc["mcpServers"]["other"]["command"], "keep");
+        assert_eq!(doc["unrelated"]["keep"], true);
+
+        // 删除只删目标键
+        let r = remove_mcp_from_agents("fresh", &["minimax-code".into()]);
+        assert!(r.all_ok, "{:?}", r.results);
+        let doc: Value = serde_json::from_str(&fs::read_to_string(&mcp).unwrap()).unwrap();
+        assert!(doc["mcpServers"].get("fresh").is_none());
+        assert_eq!(doc["mcpServers"]["other"]["command"], "keep");
+        assert_eq!(doc["unrelated"]["keep"], true);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn other_agents_still_replace_whole_entry() {
+        let home = TempHome::new("omo-mcp-replace");
+        fs::create_dir_all(home.omo_dir()).unwrap();
+        let seed = json!({
+            "mcpServers": {
+                "existing": { "type": "stdio", "command": "old", "enabled": false }
+            }
+        });
+        fs::write(home.omo_mcp(), serde_json::to_string(&seed).unwrap()).unwrap();
+
+        let r = apply_mcp_to_agents(&draft_stdio("existing"), &["omo".into()]);
+        assert!(r.all_ok, "{:?}", r.results);
+
+        let doc: Value =
+            serde_json::from_str(&fs::read_to_string(home.omo_mcp()).unwrap()).unwrap();
+        assert_eq!(doc["mcpServers"]["existing"]["command"], "echo");
+        assert!(doc["mcpServers"]["existing"].get("enabled").is_none());
     }
 }

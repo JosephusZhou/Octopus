@@ -235,6 +235,22 @@ static AGENT_SPECS: &[AgentProjectSpec] = &[
             jsonc: false,
         }),
     },
+    AgentProjectSpec {
+        name: "minimax-code",
+        root_file: Some("AGENTS.md"),
+        config_dir: ".minimax",
+        full_sub_dirs: &[],
+        shared_sub_dirs: &[],
+        config_files: &[],
+        // MiniMax Code 原生扫描 `.agents/skills`，不建也不链自己的 skills 目录。
+        skills_own_dir: false,
+        // 与 claude-code 共用仓库根 `.mcp.json`（同为标准 mcpServers），按标题合并。
+        mcp: Some(ProjectMcpSpec {
+            file: ".mcp.json",
+            dialect: McpDialect::JsonMcpServers,
+            jsonc: false,
+        }),
+    },
 ];
 
 fn find_spec(name: &str) -> Option<&'static AgentProjectSpec> {
@@ -662,34 +678,45 @@ fn run_init(
 
     // --- Project-level MCP files (merge by server title; never gated on overwrite) ---
     if !mcp_servers.is_empty() {
-        // Per-agent target files; summary line dedupes identical paths.
-        // claude-code 写仓库根 `.mcp.json`，workbuddy 写 `.workbuddy/mcp.json`，
-        // 两者已是不同文件，不再去重为同一目标。
-        let mut targets: Vec<(&'static AgentProjectSpec, PathBuf, McpDialect, bool)> = Vec::new();
+        // 同一目标路径只写一次（claude-code 与 minimax-code 共用仓库根 `.mcp.json`）；
+        // 保留未知字段的语义取各选中 agent 的「或」，否则后写的 agent 会整条覆盖、
+        // 抹掉前一个 agent 刚保留的 `enabled` / `description` 等字段。
+        let mut targets: Vec<(PathBuf, McpDialect, bool, bool, Vec<&'static str>)> = Vec::new();
         for req in selected_agents {
             let spec = match find_spec(&req.name) {
                 Some(s) => s,
                 None => continue, // unknown agent already reported above
             };
-            if let Some(mcp) = &spec.mcp {
-                targets.push((spec, base.join(mcp.file), mcp.dialect, mcp.jsonc));
+            let Some(mcp) = &spec.mcp else { continue };
+            let path = base.join(mcp.file);
+            let preserve = crate::mcp_config::preserves_unknown_mcp_fields(spec.name);
+            match targets.iter_mut().find(|t| t.0 == path) {
+                Some(t) => {
+                    t.3 |= preserve;
+                    t.4.push(spec.name);
+                }
+                None => targets.push((path, mcp.dialect, mcp.jsonc, preserve, vec![spec.name])),
             }
         }
 
         let mut written_files: HashSet<PathBuf> = HashSet::new();
-        for (spec, path, dialect, jsonc) in &targets {
+        for (path, dialect, jsonc, preserve, agent_names) in &targets {
             let mut ok_count = 0usize;
             for draft in mcp_servers {
                 // Pi 及其衍生 OmO 内置 MCP 仅支持 stdio 与 streamable HTTP，拒绝 legacy SSE；
                 // JsonMcpServers 方言被 claude-desktop/workbuddy/pi/omo 共用，按 agent 名拦截。
-                if matches!(spec.name, "pi" | "omo") && draft.transport == "sse" {
+                if agent_names.iter().any(|name| matches!(*name, "pi" | "omo"))
+                    && draft.transport == "sse"
+                {
                     errors.push(format!(
                         "写入 MCP「{}」失败: Pi / OmO 内置 MCP 仅支持 stdio 与 streamable HTTP，不支持 SSE",
                         draft.title
                     ));
                     continue;
                 }
-                match crate::mcp_config::apply_draft_to_file(path, *dialect, *jsonc, draft) {
+                match crate::mcp_config::apply_draft_to_file(
+                    path, *dialect, *jsonc, draft, *preserve,
+                ) {
                     Ok(_) => ok_count += 1,
                     Err(e) => errors.push(format!("写入 MCP「{}」失败: {}", draft.title, e)),
                 }
@@ -1596,6 +1623,135 @@ mod tests {
         );
         cleanup(&base);
         cleanup(&lib_skill);
+    }
+
+    #[test]
+    fn minimax_code_project_skeleton_full_and_symlink() {
+        for (tag, mode) in [("full", InitMode::Full), ("symlink", InitMode::Symlink)] {
+            let base = scratch(&format!("minimax-{tag}"));
+            let lib_skill = scratch("minimax-lib-skill");
+            fs::write(lib_skill.join("SKILL.md"), "# demo\n").unwrap();
+            let sources = vec![("demo".to_string(), lib_skill.clone())];
+
+            let result = run_init(
+                &base,
+                &[req("minimax-code")],
+                &mode,
+                false,
+                &[mcp_draft("shared-server")],
+                &sources,
+                SkillInstallMode::Copy,
+            );
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+
+            assert!(base.join("AGENTS.md").is_file());
+            assert!(base.join(".minimax").is_dir());
+            // 原生读共享 `.agents/skills`，不建也不链 `.minimax/skills`。
+            assert!(base.join(".agents/skills/demo/SKILL.md").is_file());
+            assert!(!base.join(".minimax/skills").exists());
+
+            let doc: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(base.join(".mcp.json")).unwrap()).unwrap();
+            assert_eq!(doc["mcpServers"]["shared-server"]["command"], "npx");
+
+            cleanup(&base);
+            cleanup(&lib_skill);
+        }
+    }
+
+    #[test]
+    fn minimax_code_project_mcp_preserves_unknown_fields() {
+        let base = scratch("minimax-mcp-preserve");
+        fs::write(
+            base.join(".mcp.json"),
+            r#"{"mcpServers":{"shared-server":{"type":"stdio","command":"old","enabled":false}},"unrelated":{"keep":true}}"#,
+        )
+        .unwrap();
+
+        let result = run_init(
+            &base,
+            &[req("minimax-code")],
+            &InitMode::Full,
+            false,
+            &[mcp_draft("shared-server")],
+            &[],
+            SkillInstallMode::Link,
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(base.join(".mcp.json")).unwrap()).unwrap();
+        let entry = &doc["mcpServers"]["shared-server"];
+        assert_eq!(entry["command"], "npx");
+        assert_eq!(entry["enabled"], false);
+        assert_eq!(doc["unrelated"]["keep"], true);
+        cleanup(&base);
+    }
+
+    #[test]
+    fn minimax_code_and_claude_code_share_root_mcp_json() {
+        let base = scratch("minimax-claude-mcp");
+        fs::write(
+            base.join(".mcp.json"),
+            r#"{"mcpServers":{"other":{"type":"stdio","command":"keep"}},"unrelated":{"keep":true}}"#,
+        )
+        .unwrap();
+
+        let result = run_init(
+            &base,
+            &[req("claude-code"), req("minimax-code")],
+            &InitMode::Full,
+            false,
+            &[mcp_draft("shared-server")],
+            &[],
+            SkillInstallMode::Link,
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(base.join(".mcp.json")).unwrap()).unwrap();
+        let servers = doc["mcpServers"].as_object().unwrap();
+        assert_eq!(servers.len(), 2, "{servers:?}");
+        assert_eq!(doc["mcpServers"]["shared-server"]["command"], "npx");
+        assert_eq!(doc["mcpServers"]["other"]["command"], "keep");
+        assert_eq!(doc["unrelated"]["keep"], true);
+        cleanup(&base);
+    }
+
+    #[test]
+    fn shared_root_mcp_json_keeps_unknown_fields_regardless_of_agent_order() {
+        for (tag, order) in [
+            ("minimax-first", [req("minimax-code"), req("claude-code")]),
+            ("claude-first", [req("claude-code"), req("minimax-code")]),
+        ] {
+            let base = scratch(&format!("shared-mcp-{tag}"));
+            fs::write(
+                base.join(".mcp.json"),
+                r#"{"mcpServers":{"shared-server":{"type":"stdio","command":"old","enabled":false}}}"#,
+            )
+            .unwrap();
+
+            let result = run_init(
+                &base,
+                &order,
+                &InitMode::Full,
+                false,
+                &[mcp_draft("shared-server")],
+                &[],
+                SkillInstallMode::Link,
+            );
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+
+            let doc: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(base.join(".mcp.json")).unwrap()).unwrap();
+            assert_eq!(doc["mcpServers"]["shared-server"]["command"], "npx");
+            // 共享文件上不因勾选顺序把用户禁用的 server 意外启用。
+            assert_eq!(
+                doc["mcpServers"]["shared-server"]["enabled"], false,
+                "{tag}"
+            );
+            cleanup(&base);
+        }
     }
 
     #[test]

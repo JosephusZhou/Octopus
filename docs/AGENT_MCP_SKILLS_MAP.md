@@ -11,9 +11,9 @@
 > 改 agents 路径或方言时，**先改 `agents.rs`**，再同步本文。
 >
 > **修订摘要（相对 v3 2026-08-14）**：
-> - Agent 注册表为 11 个：`claude-code` / `claude-desktop` / `codex` / `antigravity` /
->   `workbuddy` / `trae-cn` / `qoder-cn` / `opencode` / `pi` / `oh-my-pi` / `omo`
->   （历史下线的 agent 由启动时配置升级统一清理残留）
+> - Agent 注册表为 12 个：`claude-code` / `claude-desktop` / `codex` / `antigravity` /
+>   `workbuddy` / `trae-cn` / `qoder-cn` / `opencode` / `pi` / `oh-my-pi` / `omo` /
+>   `minimax-code`（历史下线的 agent 由启动时配置升级统一清理残留）
 > - McpPath 移除 `CodebuddyMcp` 变体
 > - 模型配置后端保留 OpenCode / Pi 两个通用后端（`opencode_config` / `pi_model_config`），
 >   `pi_model_config` 同时承载 Pi、Oh-My-Pi 与 OmO
@@ -28,6 +28,9 @@
 >   `mcp_managed: true`、`skills_supported: true`，不含版本探测/门槛、安装方式识别或升级指引（路径与上游依据见 §5.9）
 > - OMP 路径按官方仓库复核：原生项目 skills 为 `.omp/skills`，本应用统一复用 `.agents/skills`；
 >   最新 npm 版本 `@oh-my-pi/pi-coding-agent@18.17.0`（2026-11-06）
+> - 2026-12-15：新增 §13「MiniMax Code」——注册身份、安装发现（CLI `mcode` 与 Desktop App）、
+>   `~/.minimax` 配置根、主配置 `config.yaml` 打开、全局 MCP（同名条目保留未知字段）、全局 Skills
+>   （`SKILL.md` 必须是普通文件）、项目级骨架；不含模型配置（见 `add-minimax-code-model-config`）
 > - 2026-11-10：新增 §12「TRAE CN / Qoder CN」——注册表、全局 MCP / Skills / 提示词、
 >   项目级骨架与项目 MCP 均已实现（v0.7.0）；TRAE 的全局 MCP 使用新增的
 >   `McpPath::AppUserData` 解析到平台应用数据目录。
@@ -57,6 +60,7 @@
 | 7 | `pi` | Pi | `~/.pi` | false |
 | 8 | `oh-my-pi` | Oh-My-Pi | `~/.omp` | false |
 | 9 | `omo` | OmO | `~/.omo` | false |
+| 10 | `minimax-code` | MiniMax Code | `~/.minimax` | false |
 
 规则（与 `sniff.rs` / `agents.rs` 一致）：
 
@@ -82,6 +86,8 @@
   - `opencode`：额外查 `%USERPROFILE%\.opencode\bin\opencode.exe`，可用 `OPENCODE_INSTALL_DIR` 覆盖为 `%OPENCODE_INSTALL_DIR%\opencode.exe`
   - `omo`：`%USERPROFILE%\.local\bin\omo.exe`、`%APPDATA%\npm\omo.cmd`、
     `%USERPROFILE%\.bun\bin\omo.exe`、`%LOCALAPPDATA%\pnpm\omo.cmd`
+  - `minimax-code`：三个 App 安装根下的 `MiniMax Code\MiniMax Code.exe`；CLI 为
+    `MCODE_INSTALL_DIR\mcode.cmd`，未设置时 `%USERPROFILE%\.minimax-code\mcode.cmd`
 - Windows managed 目录（`platform::windows_managed_bin_dirs_for_home`，只收已存在的目录）：
   `AppData/Roaming/npm`、`AppData/Local/pnpm`、`AppData/Local/Volta/bin`、`.pi/agent/bin`、
   `AppData/Local/omp`、`.opencode/bin`、`scoop/shims`、`.cargo/bin`、`AppData/Local/Yarn/bin`，
@@ -133,6 +139,7 @@
 | `pi` | `~/.pi/agent/skills` | ✅ |
 | `oh-my-pi` | `~/.omp/agent/skills` | ✅ |
 | `omo` | `~/.omo/agent/skills` | ✅ |
+| `minimax-code` | `~/.minimax/skills`（`SKILL.md` 必须是普通文件，目录可软链） | ✅ |
 
 ### 3.4 写策略（已实现于 `mcp_config.rs`）
 
@@ -162,6 +169,7 @@
 | `pi` | `~/.pi/agent/mcp.json`（内置 builtin:mcp） | `JsonMcpServers` | `~/.pi/agent/skills` |
 | `oh-my-pi` | `~/.omp/agent/mcp.json` | `JsonMcpServers` | `~/.omp/agent/skills` |
 | `omo` | `~/.omo/agent/mcp.json` | `JsonMcpServers` | `~/.omo/agent/skills` |
+| `minimax-code` | `~/.minimax/mcp.json` | `JsonMcpServers`（同名条目保留未知字段） | `~/.minimax/skills` |
 
 ---
 
@@ -601,11 +609,17 @@ if removeFromAgentConfigs:
 | `pi` | `.pi/mcp.json`（单层，无 `agent` 层） | `JsonMcpServers` | ❌（兼容 `.agents/skills`，不建 `.pi/skills`） |
 | `oh-my-pi` | `.omp/mcp.json`（单层，无 `agent` 层） | `JsonMcpServers` | ❌（原生 `.omp/skills`，本应用统一复用 `.agents/skills`） |
 | `omo` | `.omo/mcp.json` | `JsonMcpServers` | ❌（原生 `.agents/skills`，本应用统一复用） |
+| `minimax-code` | `.mcp.json`（仓库根，与 `claude-code` 共用） | `JsonMcpServers`（保留未知字段） | ❌（原生 `.agents/skills`） |
 | `claude-desktop` | — | ❌（桌面应用，不做项目级） | — |
 
 **写策略**：复用 `mcp_config::apply_draft_to_file` 的方言写器，**按 server title 合并**、保留文件其它键、
-原子写；不参与「覆盖/跳过」确认。claude-code 的仓库根 `.mcp.json` 与 workbuddy 的
-`.workbuddy/mcp.json` 是两个独立文件，分别写入，不再去重为同一目标。
+原子写；不参与「覆盖/跳过」确认。
+
+**共享文件去重**：同一目标路径在一次初始化里**只写一次**（`claude-code` 与 `minimax-code` 共用仓库根
+`.mcp.json`）。只要选中的 agent 里有需要保留未知字段的（`minimax-code`），该文件就整体走保留语义——
+同名条目只更新 `type` / `command` / `args` / `env` / `url` / `headers`，其余键（`enabled` /
+`description` / `timeout` 等）原样保留，**结果与勾选顺序无关**，不会把用户禁用的 server 意外启用。
+只选 `claude-code` 时行为不变（仍整条替换）。
 
 ### 8.2 项目级骨架目录与 Skills
 
@@ -614,7 +628,7 @@ if removeFromAgentConfigs:
   - **true**（`claude-code` / `workbuddy`）：Full / Symlink 模式勾选 skills 时把
     `<config_dir>/skills` 相对链接到 `.agents/skills`；
   - **false**（`codex` / `antigravity` / `trae-cn` / `qoder-cn` / `opencode` / `pi` / `oh-my-pi` /
-    `omo`）：直接依赖通用
+    `omo` / `minimax-code`）：直接依赖通用
     `.agents/skills`，不建不链自己的 skills 目录。
 - 骨架范围（2026-10-22 起收敛）：只创建 `AGENTS.md`、skills（`.agents/skills` 及 `skills_own_dir` 链接）、
   项目 MCP 文件三类，**不创建** `commands` / `rules` / `agents`（含 opencode 的 `plugins` / `tools`）
@@ -704,19 +718,20 @@ if removeFromAgentConfigs:
 
 ## 11. 结论（可执行摘要）
 
-1. **5 种 MCP 方言**覆盖 11 个注册 Agent：`TomlMcpServers` / `ClaudeJsonUser` / `JsonMcpServers` /
+1. **5 种 MCP 方言**覆盖 12 个注册 Agent：`TomlMcpServers` / `ClaudeJsonUser` / `JsonMcpServers` /
    `JsonMcp` / `JsonAntigravity`（其中 `ClaudeJsonUser` 为 Claude Code 独立方言，因其文件位置
-   `~/.claude.json` 特殊）；11 个均可写全局 MCP。
-2. **11 个 Agent**（2026-11）：`claude-code` / `claude-desktop` / `codex` / `antigravity` /
-   `workbuddy` / `trae-cn` / `qoder-cn` / `opencode` / `pi` / `oh-my-pi` / `omo`。历史下线的
+   `~/.claude.json` 特殊）；12 个均可写全局 MCP。
+2. **12 个 Agent**（2026-12）：`claude-code` / `claude-desktop` / `codex` / `antigravity` /
+   `workbuddy` / `trae-cn` / `qoder-cn` / `opencode` / `pi` / `oh-my-pi` / `omo` / `minimax-code`。历史下线的
    agent 由启动时配置升级统一清理残留（0.3.0 只清理 `codebuddy` / `codebuddy-cn`，不再清理 OMP）。
 3. **Skills** 主流是 `<root>/skills/<name>/SKILL.md`，项目优先复用通用 `.agents/skills`；
    Claude Desktop 无本地文件 skills/MCP（账户同步）；Codex 全局 skills 收敛为 `~/.codex/skills`（扫描与写入一致）。
 4. **全局应用**默认只写用户级文件；Claude Code 写 `~/.claude.json` 顶层 `mcpServers`，
    Antigravity 写 `~/.gemini/config/mcp_config.json`，**仅 stdio**，远程不建模。
-5. **项目级** MCP 由 `project_config::AGENT_SPECS` 决定落地路径；目前注册 10 个 agent，均有项目级
+5. **项目级** MCP 由 `project_config::AGENT_SPECS` 决定落地路径；目前注册 11 个 agent，均有项目级
    MCP 落点（claude-code / codex / antigravity / workbuddy / trae-cn / qoder-cn / opencode / pi /
-   oh-my-pi / omo）；OmO 项目级 MCP 写 `.omo/mcp.json`，Qoder CN 写 `.qoder/settings.json`。
+   oh-my-pi / omo / minimax-code）；OmO 项目级 MCP 写 `.omo/mcp.json`，Qoder CN 写
+   `.qoder/settings.json`，MiniMax Code 与 claude-code 共用仓库根 `.mcp.json`（见 §8.1 共享文件去重）。
 6. **OpenCode** 用 `mcp` 顶层键 + `local`/`remote`，不是 `mcpServers`；JSONC 用 `json5`。
 7. **Pi** 内置 `builtin:mcp`（不再依赖 pi-mcp-adapter），用 `JsonMcpServers` 方言，仅 stdio /
    streamable HTTP，拒绝 SSE（OmO 作为 Pi 衍生同样拦截）；模型配置经通用 `agent_model_config` + 各自后端
@@ -785,3 +800,61 @@ Qoder CN 只写 `.qoder/settings.json`：有效设置按 user `~/.qoder-cn/setti
   无需新增专用收集代码，但必须补测试确认。
 - 明确排除：`~/.trae-cn/mcps/`（内置工具元数据）、`~/.qoder-cn/mcp-router.json`（运行时路由状态，
   含本机地址与凭据），不展示、不备份、不读取内容。
+
+---
+
+## 13. MiniMax Code（已实现）
+
+> 路径依据见 [`research/minimax-code-adapter-2026-12/report.md`](research/minimax-code-adapter-2026-12/report.md)。
+
+### 13.1 注册表（`agents.rs`）
+
+| 项 | 值 |
+|---|---|
+| `name` / `display_name` / `icon` | `minimax-code` / MiniMax Code / `Mc`（无品牌图标，前端回退缩写） |
+| `bin_paths` | `~/.minimax-code/bin/mcode`、`/usr/local/bin/mcode`、`/opt/homebrew/bin/mcode`、`/Applications/MiniMax Code.app` |
+| `search_names` | `mcode`（npm 全局安装靠 PATH / 托管 bin 目录命中） |
+| Windows 候选 | `push_app_candidates("MiniMax Code", "MiniMax Code.exe")`（`%LOCALAPPDATA%\Programs`、`%PROGRAMFILES%`、`%PROGRAMFILES(X86)%`）；CLI 为 `MCODE_INSTALL_DIR\mcode.cmd`，未设置时 `%USERPROFILE%\.minimax-code\mcode.cmd` |
+| `config_paths` | `~/.minimax` |
+| 全局 MCP | `~/.minimax/mcp.json`（`McpPath::Fixed(".minimax/mcp.json")` + `JsonMcpServers`，`jsonc: false`） |
+| 全局 Skills | `~/.minimax/skills` |
+| 全局提示词 | `~/.minimax/AGENTS.md` |
+| 主配置（独立于 MCP） | `~/.minimax/config.yaml`（`agent_open::resolve_settings_file` 的 `minimax-code` 分支） |
+
+Desktop App 内置 Runtime 不作为 CLI 安装识别：只有静态 App 路径与 PATH 中的 `mcode` 会被报告。
+
+### 13.2 全局 MCP 写入：同名条目保留未知字段
+
+MiniMax Code 的条目带 App 写入的扩展字段（`enabled` / `description` / `timeout` 等）。
+`mcp_config::apply_json_object_key_preserving`（仅 `minimax-code` 走这条路径，全局 `apply_one` 与
+项目级 `apply_draft_to_file` 共用）：
+
+- 只更新管理字段 `type` / `command` / `args` / `env` / `url` / `headers`；
+- 写入前先清掉全部管理字段，因此切换传输（http → stdio）后旧 `url` / `headers` 不残留；
+- 其余未知键原样保留（不会把 `enabled: false` 的 server 意外启用）；
+- 删除仍只移除目标 title；其它 Agent 的**全局**写入仍是整条替换，行为不变。
+- 项目级共享 `.mcp.json` 上，只要本次选中了 `minimax-code`，该文件就整体走保留语义（见 §8.1）。
+
+### 13.3 全局 Skills
+
+`~/.minimax/skills/<name>/SKILL.md`，不递归嵌套目录。MiniMax Code 允许技能目录是软链，
+但要求 `SKILL.md` 本身是普通文件，因此 `skills.rs` 对 `minimax-code` 用
+`is_skill_dir_for_agent`（`symlink_metadata` 判定普通文件），其余 Agent 判定不变。
+安装侧同样按目标 Agent 复核源目录（`sync_skill_installations`）：库技能的 `SKILL.md` 是软链时，
+对 `minimax-code` 直接报错跳过，不会装出扫描看不见、也解除不掉的目录。
+
+### 13.4 项目级落点（`project_config::AGENT_SPECS`）
+
+| `name` | root_file | config_dir | skills_own_dir | 项目 MCP | 方言 |
+|---|---|---|---|---|---|
+| `minimax-code` | `AGENTS.md` | `.minimax` | false（原生读 `.agents/skills`） | `.mcp.json`（仓库根，与 `claude-code` 共用） | `JsonMcpServers`（保留未知字段） |
+
+### 13.5 限制
+
+- 只识别默认数据根 `~/.minimax`：设置 `MINIMAX_DATA_DIR` / `MAVIS_DATA_DIR` 或用 `--profile`
+  （`~/.minimax-<name>`）的用户，Octopus 仍读写默认路径。
+- 不接入项目 `hooks.json`，不新增 `streamable-http` 传输选项（`http` 已被本地配置接受）。
+- 技能列表只扫 `~/.minimax/skills`：MiniMax Code 还会兼容读取 `~/.claude/skills`、
+  `~/.codex/skills`、`~/.agents/skills`，那些目录里的技能生效但不在 MiniMax Code 名下显示。
+- 模型配置读写不在本次范围（见 `add-minimax-code-model-config`）。
+- 前端无官方单色图标资源，`AGENT_PROJECT_INFOS` 只登记条目，图标走缩写回退。

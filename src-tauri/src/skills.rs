@@ -565,6 +565,22 @@ fn is_skill_dir(path: &Path) -> bool {
     path.is_dir() && (path.join("SKILL.md").exists() || path.join("skill.md").exists())
 }
 
+/// MiniMax Code 要求 `SKILL.md` 本身是普通文件（技能目录可以是软链）；其余 Agent 沿用
+/// `is_skill_dir`，不改动既有扫描结果。
+fn is_skill_dir_for_agent(agent: &str, path: &Path) -> bool {
+    if agent != "minimax-code" {
+        return is_skill_dir(path);
+    }
+    if !path.is_dir() {
+        return false;
+    }
+    ["SKILL.md", "skill.md"].iter().any(|name| {
+        fs::symlink_metadata(path.join(name))
+            .map(|meta| meta.file_type().is_file())
+            .unwrap_or(false)
+    })
+}
+
 /// 技能展示名：frontmatter `name`，缺省回落到目录名。
 fn skill_display_name(skill_dir: &Path) -> String {
     let doc = read_skill_doc(skill_dir);
@@ -679,7 +695,7 @@ fn scan_applied_agents() -> HashMap<String, BTreeSet<String>> {
             };
             for entry in entries.flatten() {
                 let path = entry.path();
-                if !is_skill_dir(&path) {
+                if !is_skill_dir_for_agent(target.agent, &path) {
                     continue;
                 }
                 let id = entry.file_name().to_string_lossy().to_string();
@@ -713,7 +729,7 @@ pub(crate) fn count_agent_skills(agent: &str) -> usize {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if !is_skill_dir(&path) {
+            if !is_skill_dir_for_agent(agent, &path) {
                 continue;
             }
             let id = entry.file_name().to_string_lossy().to_string();
@@ -760,7 +776,7 @@ pub(crate) fn list_agent_skills(agent: &str) -> Vec<AgentSkillInfo> {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if !is_skill_dir(&path) {
+            if !is_skill_dir_for_agent(agent, &path) {
                 continue;
             }
             let id = entry.file_name().to_string_lossy().to_string();
@@ -1987,6 +2003,15 @@ fn sync_skill_installations(
         };
         if !target.supported {
             errors.push(format!("{} 暂不支持 Skills 目录，已跳过", agent));
+            continue;
+        }
+        // 扫描端对 MiniMax Code 要求 SKILL.md 是普通文件；装之前按目标 Agent 复核源目录，
+        // 否则会装出一个扫描看不见、解除时也清不掉的目录。
+        if !is_skill_dir_for_agent(agent.as_str(), lib_skill_dir) {
+            errors.push(format!(
+                "{}：SKILL.md 必须是普通文件（不能是软链接）",
+                agent
+            ));
             continue;
         }
         let root = match target.roots.first() {
@@ -5246,6 +5271,85 @@ body
         assert!(meta.is_dir() && !meta.file_type().is_symlink());
         assert!(dest.join("SKILL.md").is_file());
         assert_eq!(count_agent_skills("omo"), 1);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn minimax_code_skills_link_scan_and_strict_skill_md() {
+        let home = TempHome::new("minimax-skills-install");
+        let lib_skill = home.path.join(".octopus/skills/demo");
+        fs::create_dir_all(&lib_skill).unwrap();
+        fs::write(
+            lib_skill.join("SKILL.md"),
+            "---\nname: demo\ndescription: minimax test\n---\n# Demo\n",
+        )
+        .unwrap();
+
+        let desired: BTreeSet<String> = ["minimax-code".to_string()].into_iter().collect();
+        let link = sync_skill_installations(
+            "demo",
+            &lib_skill,
+            &desired,
+            &desired,
+            SkillInstallMode::Link,
+        );
+        assert!(link.errors.is_empty(), "{:?}", link.errors);
+
+        let dest = home.path.join(".minimax/skills/demo");
+        assert!(dest.join("SKILL.md").is_file());
+        assert_eq!(count_agent_skills("minimax-code"), 1);
+        assert!(list_agent_skills("minimax-code")
+            .iter()
+            .any(|skill| skill.id == "demo"));
+        assert!(scan_applied_agents()
+            .get("demo")
+            .is_some_and(|agents| agents.contains("minimax-code")));
+
+        // SKILL.md 本身是软链、或根本没有 SKILL.md 的目录不计入（MiniMax Code 不认）。
+        let root = home.path.join(".minimax/skills");
+        let linked_md = root.join("linked-md");
+        fs::create_dir_all(&linked_md).unwrap();
+        std::os::unix::fs::symlink(lib_skill.join("SKILL.md"), linked_md.join("SKILL.md")).unwrap();
+        fs::create_dir_all(root.join("no-md")).unwrap();
+
+        assert_eq!(count_agent_skills("minimax-code"), 1);
+        assert!(!list_agent_skills("minimax-code")
+            .iter()
+            .any(|skill| skill.id == "linked-md" || skill.id == "no-md"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn minimax_code_rejects_symlinked_skill_md_on_install() {
+        let home = TempHome::new("minimax-symlink-skill-md");
+        let real = home.path.join("real/SKILL.md");
+        fs::create_dir_all(real.parent().unwrap()).unwrap();
+        fs::write(&real, "---\nname: demo\n---\n# Demo\n").unwrap();
+        let lib_skill = home.path.join(".octopus/skills/demo");
+        fs::create_dir_all(&lib_skill).unwrap();
+        std::os::unix::fs::symlink(&real, lib_skill.join("SKILL.md")).unwrap();
+
+        // 装之前按目标 Agent 复核：MiniMax Code 拒绝，不留扫描看不见的目录。
+        let minimax: BTreeSet<String> = ["minimax-code".to_string()].into_iter().collect();
+        let outcome = sync_skill_installations(
+            "demo",
+            &lib_skill,
+            &minimax,
+            &minimax,
+            SkillInstallMode::Copy,
+        );
+        assert!(
+            outcome.errors.iter().any(|e| e.contains("普通文件")),
+            "{:?}",
+            outcome.errors
+        );
+        assert!(!home.path.join(".minimax/skills/demo").exists());
+
+        // 其它 Agent 判定不变，仍可安装。
+        let omo: BTreeSet<String> = ["omo".to_string()].into_iter().collect();
+        let ok = sync_skill_installations("demo", &lib_skill, &omo, &omo, SkillInstallMode::Copy);
+        assert!(ok.errors.is_empty(), "{:?}", ok.errors);
+        assert!(home.path.join(".omo/agent/skills/demo/SKILL.md").exists());
     }
 
     #[cfg(not(windows))]

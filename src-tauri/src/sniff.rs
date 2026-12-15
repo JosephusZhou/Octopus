@@ -347,6 +347,66 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    /// 只含静态安装路径的 MiniMax Code 规格：不走 PATH，避免本机是否装了 `mcode` 影响断言。
+    fn minimax_spec(bin_paths: &'static [&'static str]) -> crate::agents::AgentSpec {
+        crate::agents::AgentSpec {
+            name: "minimax-code",
+            display_name: "MiniMax Code",
+            icon: "Mc",
+            bin_paths,
+            search_names: &[],
+            config_paths: &[],
+            scan_app_support: false,
+            mcp: crate::agents::McpSpec {
+                dialect: crate::agents::McpDialect::JsonMcpServers,
+                path: crate::agents::McpPath::Fixed(".minimax/mcp.json"),
+                jsonc: false,
+            },
+            mcp_managed: true,
+            skills_roots: &[],
+            skills_supported: true,
+            prompt_file: Some("AGENTS.md"),
+            shared_root: None,
+        }
+    }
+
+    #[test]
+    fn minimax_code_static_install_path_is_found() {
+        // 不用系统临时目录：`is_shim_path` 会把 temp 下的路径全部当 shim 过滤掉。
+        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "target/octopus-minimax-sniff-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let bin_dir = base.join(".minimax-code/bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let installed = bin_dir.join("mcode");
+        fs::write(&installed, "#!/bin/sh\n").unwrap();
+
+        let installed_path: &'static str =
+            Box::leak(installed.to_string_lossy().to_string().into_boxed_str());
+        let bin_paths: &'static [&'static str] = Box::leak(vec![installed_path].into_boxed_slice());
+        assert_eq!(
+            super::collect_install_paths(&minimax_spec(bin_paths)),
+            vec![installed_path.to_string()]
+        );
+
+        let missing: &'static [&'static str] = &["/no/such/dir/mcode"];
+        assert!(super::collect_install_paths(&minimax_spec(missing)).is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn minimax_code_is_registered_for_sniff() {
+        let results = super::sniff_agents();
+        let row = results
+            .iter()
+            .find(|r| r.name == "minimax-code")
+            .expect("minimax-code 未进入扫描结果");
+        assert_eq!(row.display_name, "MiniMax Code");
+    }
+
     #[test]
     fn unknown_agent_is_not_installed() {
         assert!(!is_agent_installed("__no_such_agent__"));

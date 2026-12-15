@@ -198,6 +198,18 @@ pub fn windows_bin_candidates_with_env(
             push_unique(&mut out, env_join(env, "USERPROFILE", ".bun/bin/omo.exe"));
             push_unique(&mut out, env_join(env, "LOCALAPPDATA", "pnpm/omo.cmd"));
         }
+        "minimax-code" => {
+            push_app_candidates(&mut out, env, "MiniMax Code", "MiniMax Code.exe");
+            // 官方 PowerShell 脚本的启动器落在安装根目录（不在 bin\ 下）：
+            // 默认 `%USERPROFILE%\.minimax-code`，可用 MCODE_INSTALL_DIR 覆盖。
+            if let Some(dir) = env("MCODE_INSTALL_DIR") {
+                push_unique(&mut out, Some(dir.join("mcode.cmd")));
+            }
+            push_unique(
+                &mut out,
+                env_join(env, "USERPROFILE", ".minimax-code/mcode.cmd"),
+            );
+        }
         // CLI-only agents rely on PATH + PATHEXT; no extra App paths.
         _ => {}
     }
@@ -474,6 +486,32 @@ static AGENTS: &[AgentSpec] = &[
         prompt_file: Some("agent/AGENTS.md"),
         shared_root: None,
     },
+    // 12. MiniMax Code（CLI `mcode` + Desktop App；数据根 `~/.minimax`）
+    // 不建模 MINIMAX_DATA_DIR / --profile 数据目录覆盖，只识别默认 `~/.minimax`。
+    AgentSpec {
+        name: "minimax-code",
+        display_name: "MiniMax Code",
+        icon: "Mc",
+        bin_paths: &[
+            "~/.minimax-code/bin/mcode",
+            "/usr/local/bin/mcode",
+            "/opt/homebrew/bin/mcode",
+            "/Applications/MiniMax Code.app",
+        ],
+        search_names: &["mcode"],
+        config_paths: &["~/.minimax"],
+        scan_app_support: false,
+        mcp: McpSpec {
+            dialect: McpDialect::JsonMcpServers,
+            path: McpPath::Fixed(".minimax/mcp.json"),
+            jsonc: false,
+        },
+        mcp_managed: true,
+        skills_roots: &["~/.minimax/skills"],
+        skills_supported: true,
+        prompt_file: Some("AGENTS.md"),
+        shared_root: None,
+    },
 ];
 
 #[cfg(test)]
@@ -588,6 +626,43 @@ mod tests {
                     "{name} 缺少 {root}: {joined:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn minimax_code_candidates_cover_script_install() {
+        let env = fake_env(&[("USERPROFILE", r"C:\Users\alice")]);
+        let dirs = windows_bin_candidates_with_env(find("minimax-code").expect("spec"), &env);
+        assert!(
+            has(&dirs, r"C:\Users\alice\.minimax-code\mcode.cmd"),
+            "{dirs:?}"
+        );
+    }
+
+    #[test]
+    fn minimax_code_candidates_respect_install_dir() {
+        let env = fake_env(&[
+            ("USERPROFILE", r"C:\Users\alice"),
+            ("MCODE_INSTALL_DIR", r"D:\mcode"),
+        ]);
+        let dirs = windows_bin_candidates_with_env(find("minimax-code").expect("spec"), &env);
+        assert!(has(&dirs, r"D:\mcode\mcode.cmd"), "{dirs:?}");
+    }
+
+    #[test]
+    fn minimax_code_app_candidates_cover_all_three_roots() {
+        let env = fake_env(&[
+            ("LOCALAPPDATA", r"C:\Users\alice\AppData\Local"),
+            ("PROGRAMFILES", r"C:\Program Files"),
+            ("PROGRAMFILES(X86)", r"C:\Program Files (x86)"),
+        ]);
+        let dirs = windows_bin_candidates_with_env(find("minimax-code").expect("spec"), &env);
+        for want in [
+            r"C:\Users\alice\AppData\Local\Programs\MiniMax Code\MiniMax Code.exe",
+            r"C:\Program Files\MiniMax Code\MiniMax Code.exe",
+            r"C:\Program Files (x86)\MiniMax Code\MiniMax Code.exe",
+        ] {
+            assert!(has(&dirs, want), "{want} 缺失: {dirs:?}");
         }
     }
 

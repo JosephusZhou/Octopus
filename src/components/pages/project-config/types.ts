@@ -68,4 +68,10 @@ export const AGENT_PROJECT_INFOS: AgentProjectInfo[] = [
   { name: "pi", displayName: "Pi", rootFile: "AGENTS.md", configDir: ".pi" },
   { name: "oh-my-pi", displayName: "Oh-My-Pi", rootFile: "AGENTS.md", configDir: ".omp" },
   { name: "omo", displayName: "OmO", rootFile: "AGENTS.md", configDir: ".omo" },
+  {
+    name: "minimax-code",
+    displayName: "MiniMax Code",
+    rootFile: "AGENTS.md",
+    configDir: ".minimax",
+  },
 ];
