@@ -124,7 +124,9 @@ fn family_paths(agent: ModelConfigAgent) -> Result<FamilyPaths, String> {
                 settings_yaml: true,
             })
         }
-        ModelConfigAgent::Opencode => unreachable!("opencode 不走 Pi 家族后端"),
+        ModelConfigAgent::Opencode | ModelConfigAgent::MinimaxCode => {
+            unreachable!("opencode / minimax-code 不走 Pi 家族后端")
+        }
     }
 }
 
@@ -1201,7 +1203,9 @@ pub fn set_defaults(
                 view: Some(get_config(agent)?),
             })
         }
-        ModelConfigAgent::Opencode => unreachable!("opencode 不走 Pi 家族后端"),
+        ModelConfigAgent::Opencode | ModelConfigAgent::MinimaxCode => {
+            unreachable!("opencode / minimax-code 不走 Pi 家族后端")
+        }
     }
 }
 

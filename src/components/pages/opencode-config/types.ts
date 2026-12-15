@@ -1,7 +1,7 @@
-/** OpenCode / Pi / Oh-My-Pi 配置页的共享类型。 */
+/** OpenCode / Pi / Oh-My-Pi / MiniMax Code 配置页的共享类型。 */
 
 /** 支持可视化模型配置的 agent 标识。 */
-export type ModelConfigAgentId = "opencode" | "pi" | "oh-my-pi" | "omo";
+export type ModelConfigAgentId = "opencode" | "pi" | "oh-my-pi" | "omo" | "minimax-code";
 
 export interface AgentVariantView {
   id: string;
@@ -66,7 +66,7 @@ export interface LegacyMigrationInfo {
 }
 
 export interface AgentModelConfigView {
-  /** opencode | pi | oh-my-pi | omo */
+  /** opencode | pi | oh-my-pi | omo | minimax-code */
   agent: ModelConfigAgentId;
   configPath: string;
   /** 凭据文件真实路径；展示前须 formatDisplayPath。 */

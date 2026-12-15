@@ -242,9 +242,10 @@ function applyCatalogLimits(
   const hit = findCatalogModel(catalog, form.providerId, form.id.trim());
   if (!hit) return form;
   const overwrite = options.overwrite ?? false;
-  // Pi 后端对 limit_input / output modalities 是 no-op，跳过避免无效回填
+  // Pi 后端对 limit_input / output modalities 是 no-op，跳过避免无效回填；
+  // MiniMax schema 没有 limit.input，同样不能回填。
   const supportsInputLimit = options.agent == null || options.agent === "opencode";
-  const supportsOutputModality = options.agent == null || options.agent === "opencode";
+  const supportsOutputModality = options.agent == null || !isPiFamily(options.agent);
   let next: ModelForm = form;
 
   // context
@@ -266,10 +267,9 @@ function applyCatalogLimits(
   // —— 模态字段 ——
   // 目录里 modalities 字段几乎一定能拿到（非空向量），overwrite 模式直接覆盖；
   // 非 overwrite 模式（用户手输 ID 触发）只在当前为空且目录非空时补全。
-  const hitInputMods =
-    options.agent == null || options.agent === "opencode"
-      ? hit.modalitiesInput
-      : normalizePiInputModalities(hit.modalitiesInput);
+  const hitInputMods = isPiFamily(options.agent)
+    ? normalizePiInputModalities(hit.modalitiesInput)
+    : hit.modalitiesInput;
   const hitOutputMods = hit.modalitiesOutput;
   if (overwrite) {
     // 强制覆盖：input 始终写（Pi 系也支持），output 仅 opencode 写
@@ -470,6 +470,38 @@ function piApiLabel(api: string): string {
   return PI_API_OPTIONS.find((option) => option.value === normalized)?.label ?? normalized;
 }
 
+/** MiniMax Code 的 `api` 取值：比 Pi 家族多一个 Google Generative AI。 */
+const MINIMAX_API_OPTIONS: AppSelectOption[] = [
+  ...PI_API_OPTIONS,
+  { value: "google-generative-ai", label: "Google Generative AI" },
+];
+
+function apiOptionsForAgent(agent: ModelConfigAgentId): AppSelectOption[] {
+  return agent === "minimax-code" ? MINIMAX_API_OPTIONS : PI_API_OPTIONS;
+}
+
+/** MiniMax Code 的 api 原样保留（含 google-generative-ai），不做 Pi 家族归一。 */
+function normalizeApiForAgent(agent: ModelConfigAgentId, api: string | null | undefined): string {
+  if (agent === "minimax-code") return api?.trim() || "anthropic-messages";
+  return normalizePiApi(api);
+}
+
+function apiLabelForAgent(agent: ModelConfigAgentId, api: string): string {
+  if (agent === "minimax-code") {
+    return MINIMAX_API_OPTIONS.find((option) => option.value === api)?.label ?? api;
+  }
+  return piApiLabel(api);
+}
+
+/** MiniMax Code 的 options.baseURL 原样写入，不做 Pi 家族的 /v1 补全或裁剪。 */
+function normalizeBaseUrlForAgent(
+  agent: ModelConfigAgentId,
+  baseUrl: string,
+  protocol: ProviderProtocol,
+): string {
+  return agent === "minimax-code" ? baseUrl.trim() : normalizeBaseUrlForProtocol(baseUrl, protocol);
+}
+
 /** 归一化历史保存的 API 值：未保存时默认 openai-responses；
  * 兼容旧版本误写的 `openai-chat-completions`，统一写回 Pi 系合法值 `openai-completions`。 */
 function normalizePiApi(api: string | null | undefined): string {
@@ -649,16 +681,22 @@ function normalizePiInputModalities(input: ReadonlyArray<string>): string[] {
   return hasImage ? ["text", "image"] : ["text"];
 }
 
+/** Pi 家族（models.json schema）只接受 text / text+image 输入模态，也没有 tool_call 与输出模态。
+ *  OpenCode 与 MiniMax Code 的模态是自由列表，不做收窄，否则保存时会把用户已有配置抹掉。 */
+function isPiFamily(agent: ModelConfigAgentId | undefined): boolean {
+  return agent === "pi" || agent === "oh-my-pi" || agent === "omo";
+}
+
 function inputModalitiesForAgent(
   agent: ModelConfigAgentId,
   input: ReadonlyArray<string>,
 ): string[] {
-  return agent === "opencode" ? [...input] : normalizePiInputModalities(input);
+  return isPiFamily(agent) ? normalizePiInputModalities(input) : [...input];
 }
 
 function toggleInputModality(list: string[], value: string, agent: ModelConfigAgentId): string[] {
   const next = toggleModality(list, value);
-  if (agent === "opencode") return next;
+  if (!isPiFamily(agent)) return next;
   // Pi 的 schema 只允许 text 或 text + image；取消 text 时同时取消 image，
   // 让「未设置 input」仍保持合法，而不会产生 image-only 数组。
   if (value === "text" && !next.includes("text")) return [];
@@ -695,6 +733,12 @@ const AGENT_TABS: { id: ModelConfigAgentId; label: string; notInstalledHint: str
     notInstalledHint:
       "请先安装 OmO CLI（`omo` 命令，例如 npm i -g omo-ai，或 curl -fsSL https://get.omo.dev/install.sh | bash），安装后重新打开本页即可管理供应商与模型配置。",
   },
+  {
+    id: "minimax-code",
+    label: "MiniMax Code",
+    notInstalledHint:
+      "请先安装 MiniMax Code（CLI `mcode` 或 Desktop App），安装后重新打开本页即可管理自定义供应商与模型配置。",
+  },
 ];
 
 function agentLabel(id: ModelConfigAgentId): string {
@@ -722,6 +766,8 @@ const SECONDARY_SLOT: Record<
     badge: "quick",
     hint: "写入 ~/.omo/omo.jsonc 的 [native].categories.quick.model；保存会以标准 JSON 重写该文件，注释可能丢失。",
   },
+  // MiniMax Code 没有第二模型槽位对应的配置键。
+  "minimax-code": null,
 };
 
 function secondarySlot(agent: ModelConfigAgentId) {
@@ -1124,7 +1170,7 @@ export function ModelConfigAgentPage({
     setProviderForm({
       ...providerForm,
       name: p.name || providerForm.name,
-      baseUrl: normalizeBaseUrlForProtocol(providerBaseUrlForProtocol(p, protocol), protocol),
+      baseUrl: normalizeBaseUrlForAgent(agent, providerBaseUrlForProtocol(p, protocol), protocol),
     });
     // Credentials are resolved by Rust when saving the binding, not copied into this draft.
     setProviderForm((prev) => (prev ? { ...prev, apiKey: "", apiKeyTouched: false } : prev));
@@ -1144,7 +1190,7 @@ export function ModelConfigAgentPage({
     setFormError("");
     setShowApiKey(false);
     const npm = isOpenCode ? normalizeOpenCodeNpm(p.package) : "@ai-sdk/openai";
-    const api = normalizePiApi(p.api);
+    const api = normalizeApiForAgent(agent, p.api);
     const protocol = isOpenCode ? protocolForNpm(undefined, npm) : protocolForApi(undefined, api);
     const form: ProviderForm = {
       id: p.id,
@@ -1152,7 +1198,7 @@ export function ModelConfigAgentPage({
       name: p.name ?? "",
       npm,
       api,
-      baseUrl: normalizeBaseUrlForProtocol(p.baseUrl ?? "", protocol),
+      baseUrl: normalizeBaseUrlForAgent(agent, p.baseUrl ?? "", protocol),
       timeout: p.timeout != null ? String(p.timeout) : "",
       chunkTimeout: p.chunkTimeout != null ? String(p.chunkTimeout) : "",
       apiKey: "",
@@ -1425,8 +1471,8 @@ export function ModelConfigAgentPage({
         modalitiesInput: modelForm.modalitiesInput,
         modalitiesOutput: modelForm.modalitiesOutput,
         reasoning: modelForm.reasoning,
-        // toolCall 为 OpenCode 专属（2.x capabilities.tools）；Pi 家族仅建模 reasoning
-        toolCall: isOpenCode ? modelForm.toolCall : null,
+        // toolCall 只有 OpenCode（2.x capabilities.tools）与 MiniMax Code 建模；Pi 家族仅 reasoning
+        toolCall: isPiFamily(agent) ? null : modelForm.toolCall,
         // attachment / status / thinkingType 是 1.x 遗留（2.x 用 capabilities 表达），不再上报
         thinkingBudgetTokens: isOpenCode
           ? (() => {
@@ -1574,7 +1620,7 @@ export function ModelConfigAgentPage({
         return hit;
       })()
     : null;
-  const inputModalityOptions = agent === "opencode" ? MODALITY_OPTIONS : PI_MODALITY_OPTIONS;
+  const inputModalityOptions = isPiFamily(agent) ? PI_MODALITY_OPTIONS : MODALITY_OPTIONS;
   // 当前 package 不在预置列表时（如 `@ai-sdk/openai-compatible` 之外的第三方包）临时补一项，
   // 否则下拉框只显示占位符，用户随手保存就会把原 package 改掉。
   const npmSelectOptions = useMemo<AppSelectOption[]>(() => {
@@ -1796,7 +1842,7 @@ export function ModelConfigAgentPage({
                         ) : null}
                         {p.api ? (
                           <span className="oc-provider-url" title={p.api}>
-                            {!isOpenCode ? piApiLabel(p.api) : p.api}
+                            {!isOpenCode ? apiLabelForAgent(agent, p.api) : p.api}
                           </span>
                         ) : null}
                       </div>
@@ -2043,12 +2089,13 @@ export function ModelConfigAgentPage({
                       id="oc-api-format"
                       labelId="oc-api-format-label"
                       value={providerForm.api}
-                      options={PI_API_OPTIONS}
+                      options={apiOptionsForAgent(agent)}
                       onChange={(api) =>
                         setProviderForm({
                           ...providerForm,
                           api,
-                          baseUrl: normalizeBaseUrlForProtocol(
+                          baseUrl: normalizeBaseUrlForAgent(
+                            agent,
                             providerForm.baseUrl,
                             protocolForApi(
                               aiProviders.find((p) => p.id === formAiProviderId)?.providerTypes,
@@ -2395,7 +2442,9 @@ export function ModelConfigAgentPage({
                       </button>
                     )}
                   </div>
-                  <div className="oc-form-grid oc-form-grid-3">
+                  {/* 只有 OpenCode 有 limit.input；Pi 家族与 MiniMax schema 都没有这个键，
+                      展示出来只会让用户填了个寂寞。 */}
+                  <div className={isOpenCode ? "oc-form-grid oc-form-grid-3" : "oc-form-grid"}>
                     <input
                       className="form-input"
                       inputMode="numeric"
@@ -2404,14 +2453,16 @@ export function ModelConfigAgentPage({
                       onChange={(e) => setModelForm({ ...modelForm, limitContext: e.target.value })}
                       disabled={busy}
                     />
-                    <input
-                      className="form-input"
-                      inputMode="numeric"
-                      placeholder="input"
-                      value={modelForm.limitInput}
-                      onChange={(e) => setModelForm({ ...modelForm, limitInput: e.target.value })}
-                      disabled={busy}
-                    />
+                    {isOpenCode && (
+                      <input
+                        className="form-input"
+                        inputMode="numeric"
+                        placeholder="input"
+                        value={modelForm.limitInput}
+                        onChange={(e) => setModelForm({ ...modelForm, limitInput: e.target.value })}
+                        disabled={busy}
+                      />
+                    )}
                     <input
                       className="form-input"
                       inputMode="numeric"
@@ -2460,7 +2511,7 @@ export function ModelConfigAgentPage({
                     ))}
                   </div>
                 </div>
-                {isOpenCode && (
+                {!isPiFamily(agent) && (
                   <div className="form-group">
                     <label className="form-label">输出模态</label>
                     <div className="oc-modality-checks">
@@ -2490,13 +2541,14 @@ export function ModelConfigAgentPage({
                   <label className="form-label">能力标记</label>
                   <div className="oc-modality-checks">
                     {
-                      // toolCall 为 OpenCode 专属（2.x capabilities.tools）；Pi 家族仅建模 reasoning
-                      (isOpenCode
-                        ? ([
+                      // toolCall 只有 OpenCode（2.x capabilities.tools）与 MiniMax Code 建模；
+                      // Pi 家族仅建模 reasoning
+                      (isPiFamily(agent)
+                        ? ([["reasoning", "reasoning"]] as const)
+                        : ([
                             ["reasoning", "reasoning"],
-                            ["toolCall", "tool_call（2.x tools）"],
+                            ["toolCall", "tool_call"],
                           ] as const)
-                        : ([["reasoning", "reasoning"]] as const)
                       ).map(([key, label]) => {
                         const val = modelForm[key];
                         return (

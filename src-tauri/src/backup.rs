@@ -600,8 +600,11 @@ fn build_generic_agent_unit(
                 }
             }
         }
-        // OpenCode auth（配置目录外）与 Pi 家族 auth/模型文件
-        if matches!(spec.name, "opencode" | "pi" | "oh-my-pi" | "omo") {
+        // OpenCode auth（配置目录外）与 Pi 家族 / MiniMax Code 的 auth、模型文件
+        if matches!(
+            spec.name,
+            "opencode" | "pi" | "oh-my-pi" | "omo" | "minimax-code"
+        ) {
             if let Some(auth) = agent_auth_path(spec.name) {
                 if auth.is_file() {
                     bytes = bytes.saturating_add(file_size(&auth));
@@ -642,7 +645,10 @@ fn build_generic_agent_unit(
         available,
         selected_by_default: is_found && available,
         contains_secrets: secrets
-            || matches!(spec.name, "opencode" | "codex" | "pi" | "oh-my-pi" | "omo"),
+            || matches!(
+                spec.name,
+                "opencode" | "codex" | "pi" | "oh-my-pi" | "omo" | "minimax-code"
+            ),
         estimated_bytes: bytes,
         path_summary: paths.into_iter().take(3).collect::<Vec<_>>().join(" · "),
         warnings: if is_found {
@@ -730,6 +736,8 @@ fn agent_model_files(agent_name: &str) -> Vec<PathBuf> {
             home.join(".omp/agent/config.yml"),
             home.join(".omp/agent/config.yaml"),
         ],
+        // MiniMax Code：供应商、模型、默认模型与明文 API Key 都在同一个文件里。
+        "minimax-code" => vec![home.join(".minimax/config.yaml")],
         // OmO Native 与 Pi 同一 senpi 引擎 schema；另含主配置 omo.jsonc（旧版 omo.json 兜底）。
         "omo" => vec![
             home.join(".omo/agent/models.json"),
@@ -2033,8 +2041,11 @@ fn collect_generic_agent(name: &str, out: &mut Vec<FileEntry>, warnings: &mut Ve
         }
     }
 
-    // OpenCode / Pi 家族配置目录外的补充文件（auth、供应商模型配置）
-    if matches!(spec.name, "opencode" | "pi" | "oh-my-pi" | "omo") {
+    // OpenCode / Pi 家族 / MiniMax Code 配置目录外的补充文件（auth、供应商模型配置）
+    if matches!(
+        spec.name,
+        "opencode" | "pi" | "oh-my-pi" | "omo" | "minimax-code"
+    ) {
         if let Some(auth) = agent_auth_path(spec.name) {
             push_file(
                 out,
@@ -2047,8 +2058,8 @@ fn collect_generic_agent(name: &str, out: &mut Vec<FileEntry>, warnings: &mut Ve
         }
         for f in agent_model_files(spec.name) {
             let fname = f.file_name().and_then(|n| n.to_str()).unwrap_or("models");
-            // Oh-My-Pi / OmO 的模型配置可能含明文 apiKey 或 provider headers，按敏感文件登记。
-            let secret = matches!(spec.name, "oh-my-pi" | "omo");
+            // Oh-My-Pi / OmO / MiniMax Code 的模型配置可能含明文 apiKey 或 provider headers，按敏感文件登记。
+            let secret = matches!(spec.name, "oh-my-pi" | "omo" | "minimax-code");
             push_file(
                 out,
                 &f,
@@ -2393,6 +2404,37 @@ mod tests {
         assert!(unit.available);
         assert!(unit.contains_secrets);
         assert_eq!(unit.path_summary, display_path(&mcp));
+    }
+
+    #[test]
+    fn minimax_code_config_yaml_is_collected_as_secret() {
+        let env = TempHomeEnv::new("octopus-backup-minimax");
+        let config = env.base.join(".minimax/config.yaml");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(&config, "custom_provider: {}\n").unwrap();
+
+        let spec = crate::agents::find("minimax-code").expect("minimax-code spec");
+        let unit = build_generic_agent_unit("minimax-code", "MiniMax Code", spec, true, None);
+        assert!(unit.available);
+        assert!(unit.contains_secrets);
+        assert!(unit.path_summary.contains(&display_path(&config)));
+        assert!(unit.estimated_bytes >= fs::metadata(&config).unwrap().len());
+
+        let mut out = Vec::new();
+        let mut warnings = Vec::new();
+        collect_generic_agent("minimax-code", &mut out, &mut warnings);
+        let entry = out
+            .iter()
+            .find(|e| e.source == config)
+            .expect("config.yaml 应被收集");
+        assert!(entry.secrets);
+        assert_eq!(entry.unit_id, "agent:minimax-code");
+        assert_eq!(entry.archive_path, "files/agent/minimax-code/config.yaml");
+        // 恢复时按 manifest 的 origin 写回，必须能还原成真实路径。
+        assert_eq!(
+            expand_origin_path(&entry.origin).unwrap(),
+            env.base.join(".minimax/config.yaml")
+        );
     }
 
     #[test]

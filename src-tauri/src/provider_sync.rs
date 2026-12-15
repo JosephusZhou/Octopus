@@ -1,7 +1,7 @@
 //! Provider sources and native configuration reconciliation. No remote discovery.
 use crate::{
-    agent_model_config::ModelConfigAgent, ai_provider, db, opencode_config as oc,
-    pi_model_config as pi,
+    agent_model_config::ModelConfigAgent, ai_provider, db, minimax_model_config as minimax,
+    opencode_config as oc, pi_model_config as pi,
 };
 use serde::Serialize;
 use std::{
@@ -154,6 +154,7 @@ pub fn source_view(id: &str, api: &str) -> Result<SourceView, String> {
 pub fn get_agent(agent: ModelConfigAgent) -> Result<oc::AgentModelConfigView, String> {
     let mut view = match agent {
         ModelConfigAgent::Opencode => oc::get_config()?,
+        ModelConfigAgent::MinimaxCode => minimax::get_config()?,
         a => pi::get_config(a)?,
     };
     for p in &mut view.providers {
@@ -175,6 +176,7 @@ pub fn get_agent(agent: ModelConfigAgent) -> Result<oc::AgentModelConfigView, St
 fn agent_sync_view(agent: ModelConfigAgent) -> Result<oc::AgentModelConfigView, String> {
     match agent {
         ModelConfigAgent::Opencode => oc::get_config_for_sync(),
+        ModelConfigAgent::MinimaxCode => minimax::get_config_for_sync(),
         a => pi::get_config_for_sync(a),
     }
 }
@@ -184,6 +186,7 @@ pub fn write_provider(
 ) -> Result<oc::AgentActionResult, String> {
     match agent {
         ModelConfigAgent::Opencode => oc::upsert_provider(p),
+        ModelConfigAgent::MinimaxCode => minimax::upsert_provider(p),
         a => pi::upsert_provider(a, p),
     }
 }
@@ -287,10 +290,17 @@ fn sync_agent(
         write_provider(agent, payload)?;
         match agent {
             ModelConfigAgent::Opencode => oc::sync_model_set(target, models)?,
+            ModelConfigAgent::MinimaxCode => minimax::sync_model_set(target, models)?,
             a => pi::sync_model_set(a, target, models)?,
         }
     }
-    let main = repair_slot(view.model.as_deref(), target, models);
+    // MiniMax Code 解绑只删自己的 custom_provider 条目，顶层 defaultModel 保持原样。
+    let keep_defaults = deleting && agent == ModelConfigAgent::MinimaxCode;
+    let main = if keep_defaults {
+        None
+    } else {
+        repair_slot(view.model.as_deref(), target, models)
+    };
     let small = repair_slot(view.small_model.as_deref(), target, models);
     let profile = repair_slot(view.omo_model_profile.as_deref(), target, models);
     if main.is_some() || small.is_some() {
@@ -305,6 +315,9 @@ fn sync_agent(
             ModelConfigAgent::Opencode => {
                 oc::set_defaults(payload)?;
             }
+            ModelConfigAgent::MinimaxCode => {
+                minimax::set_defaults(payload)?;
+            }
             a => {
                 pi::set_defaults(a, payload)?;
             }
@@ -317,6 +330,9 @@ fn sync_agent(
         match agent {
             ModelConfigAgent::Opencode => {
                 oc::delete_provider(target.into(), true)?;
+            }
+            ModelConfigAgent::MinimaxCode => {
+                minimax::delete_provider(target.into(), true)?;
             }
             a => {
                 pi::delete_provider(a, target.into(), true)?;
@@ -934,6 +950,9 @@ pub fn migrate_bindings() -> Result<(), String> {
             errors.push(error);
         }
     }
+    // MiniMax Code 故意不在自动迁移名单里：它的 config.yaml 是用户手写的 YAML，
+    // 按 baseURL 自动绑定会在用户无操作时整文件重写（丢注释、模型集合被来源覆盖）。
+    // 只支持显式绑定（save_agent_provider）。
     for agent in [
         ModelConfigAgent::Opencode,
         ModelConfigAgent::Pi,
@@ -1119,6 +1138,77 @@ mod tests {
             .is_empty());
         db::clear_agent_target_binding("pi", "a").unwrap();
         assert!(db::binding_migrated("agent:pi:a").unwrap());
+    }
+    #[test]
+    fn minimax_binding_syncs_models_and_unbind_keeps_other_config() {
+        let home = Home::new();
+        ai_provider::upsert_provider(payload("a", &["one", "two"])).unwrap();
+        let relative = ".minimax/config.yaml";
+        std::fs::create_dir_all(home.path.join(".minimax")).unwrap();
+        std::fs::write(
+            home.path.join(relative),
+            "defaultModel: a/one\nminimax_api:\n  baseURL: https://api.minimax.example\nprovider:\n  managed:\n    models: {}\ncustom_provider:\n  other:\n    name: Other\n    api: openai-completions\n    options:\n      baseURL: https://other.invalid/v1\n    models:\n      keep:\n        name: Keep\n",
+        )
+        .unwrap();
+        let read = |home: &Home| -> Value {
+            serde_yaml::from_str(&std::fs::read_to_string(home.path.join(relative)).unwrap())
+                .unwrap()
+        };
+
+        save_agent_provider(
+            ModelConfigAgent::MinimaxCode,
+            serde_json::from_value(json!({"id":"a","api":"openai-completions"})).unwrap(),
+            Some("a".into()),
+        )
+        .unwrap();
+
+        let root = read(&home);
+        let entry = root.pointer("/custom_provider/a").unwrap();
+        assert_eq!(
+            entry.pointer("/api").and_then(Value::as_str),
+            Some("openai-completions")
+        );
+        assert_eq!(
+            entry.pointer("/options/baseURL").and_then(Value::as_str),
+            Some("https://example.invalid/v1")
+        );
+        assert_eq!(
+            entry.pointer("/options/apiKey").and_then(Value::as_str),
+            Some("test-placeholder")
+        );
+        let models = entry.pointer("/models").unwrap().as_object().unwrap();
+        assert_eq!(models.len(), 2);
+        assert!(models.contains_key("one") && models.contains_key("two"));
+
+        // 解绑（删除来源）只删自己的条目。
+        sync_agent("a", ModelConfigAgent::MinimaxCode, "a", true).unwrap();
+        let root = read(&home);
+        assert!(root.pointer("/custom_provider/a").is_none());
+        assert!(root.pointer("/custom_provider/other/models/keep").is_some());
+        assert!(root.pointer("/provider/managed").is_some());
+        assert!(root.pointer("/minimax_api").is_some());
+        assert_eq!(
+            root.pointer("/defaultModel").and_then(Value::as_str),
+            Some("a/one")
+        );
+    }
+    #[test]
+    fn minimax_is_not_auto_migrated_or_rewritten_on_startup() {
+        let home = Home::new();
+        ai_provider::upsert_provider(payload("a", &["one", "two"])).unwrap();
+        let relative = ".minimax/config.yaml";
+        let original = "# 手写注释\ncustom_provider:\n  a:\n    name: A\n    api: openai-completions\n    options:\n      baseURL: https://example.invalid/v1\n    models:\n      handwritten:\n        name: Handwritten\n";
+        std::fs::create_dir_all(home.path.join(".minimax")).unwrap();
+        std::fs::write(home.path.join(relative), original).unwrap();
+
+        migrate_bindings().unwrap();
+
+        // baseURL 与已保存供应商完全一致也不自动建绑定，文件一个字节都不动。
+        assert!(db::agent_bindings("minimax-code").unwrap().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(home.path.join(relative)).unwrap(),
+            original
+        );
     }
     #[test]
     fn claude_default_tiers_independent_empty_and_corruption() {

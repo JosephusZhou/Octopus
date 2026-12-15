@@ -17,6 +17,7 @@ mod crypto;
 mod db;
 mod http_client;
 mod mcp_config;
+mod minimax_model_config;
 mod opencode_config;
 mod pi_model_config;
 mod platform;
@@ -925,12 +926,18 @@ async fn set_agent_model_defaults(
     agent: String,
     payload: opencode_config::SetDefaultsPayload,
 ) -> Result<opencode_config::AgentActionResult, String> {
-    let _guard = provider_sync::lock()?;
-    use agent_model_config::ModelConfigAgent;
-    match ModelConfigAgent::parse(&agent)? {
-        ModelConfigAgent::Opencode => opencode_config::set_defaults(payload),
-        a => pi_model_config::set_defaults(a, payload),
-    }
+    // 文件写入与锁等待放阻塞线程池，避免占住异步 worker（MiniMax 写入前最多等 500ms 锁）。
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = provider_sync::lock()?;
+        use agent_model_config::ModelConfigAgent;
+        match ModelConfigAgent::parse(&agent)? {
+            ModelConfigAgent::Opencode => opencode_config::set_defaults(payload),
+            ModelConfigAgent::MinimaxCode => minimax_model_config::set_defaults(payload),
+            a => pi_model_config::set_defaults(a, payload),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -962,15 +969,24 @@ async fn delete_agent_provider(
     provider_id: String,
     delete_auth: bool,
 ) -> Result<opencode_config::AgentActionResult, String> {
-    let _guard = provider_sync::lock()?;
-    use agent_model_config::ModelConfigAgent;
-    let target = provider_id.clone();
-    let result = match ModelConfigAgent::parse(&agent)? {
-        ModelConfigAgent::Opencode => opencode_config::delete_provider(provider_id, delete_auth),
-        a => pi_model_config::delete_provider(a, provider_id, delete_auth),
-    }?;
-    db::clear_agent_target_binding(&agent, &target)?;
-    Ok(result)
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = provider_sync::lock()?;
+        use agent_model_config::ModelConfigAgent;
+        let target = provider_id.clone();
+        let result = match ModelConfigAgent::parse(&agent)? {
+            ModelConfigAgent::Opencode => {
+                opencode_config::delete_provider(provider_id, delete_auth)
+            }
+            ModelConfigAgent::MinimaxCode => {
+                minimax_model_config::delete_provider(provider_id, delete_auth)
+            }
+            a => pi_model_config::delete_provider(a, provider_id, delete_auth),
+        }?;
+        db::clear_agent_target_binding(&agent, &target)?;
+        Ok(result)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -978,36 +994,42 @@ async fn upsert_agent_model(
     agent: String,
     payload: opencode_config::UpsertModelPayload,
 ) -> Result<opencode_config::AgentActionResult, String> {
-    let _guard = provider_sync::lock()?;
-    if db::agent_target_source(&agent, &payload.provider_id)?.is_some() {
-        let view = provider_sync::get_agent(agent_model_config::ModelConfigAgent::parse(&agent)?)?;
-        let exists = view
-            .providers
-            .iter()
-            .find(|p| p.id == payload.provider_id)
-            .map(|p| p.models.iter().any(|m| m.id == payload.id))
-            .unwrap_or(false);
-        if payload
-            .extra_options
-            .as_ref()
-            .is_some_and(|options| options.contains_key("id"))
-        {
-            return Err("绑定模型的额外参数不能覆盖模型 ID".into());
-        }
-        if !exists
-            || payload
-                .previous_id
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = provider_sync::lock()?;
+        if db::agent_target_source(&agent, &payload.provider_id)?.is_some() {
+            let view =
+                provider_sync::get_agent(agent_model_config::ModelConfigAgent::parse(&agent)?)?;
+            let exists = view
+                .providers
+                .iter()
+                .find(|p| p.id == payload.provider_id)
+                .map(|p| p.models.iter().any(|m| m.id == payload.id))
+                .unwrap_or(false);
+            if payload
+                .extra_options
                 .as_ref()
-                .is_some_and(|id| id != &payload.id)
-        {
-            return Err("绑定模型列表由供应商维护，不能单独新增或重命名模型".into());
+                .is_some_and(|options| options.contains_key("id"))
+            {
+                return Err("绑定模型的额外参数不能覆盖模型 ID".into());
+            }
+            if !exists
+                || payload
+                    .previous_id
+                    .as_ref()
+                    .is_some_and(|id| id != &payload.id)
+            {
+                return Err("绑定模型列表由供应商维护，不能单独新增或重命名模型".into());
+            }
         }
-    }
-    use agent_model_config::ModelConfigAgent;
-    match ModelConfigAgent::parse(&agent)? {
-        ModelConfigAgent::Opencode => opencode_config::upsert_model(payload),
-        a => pi_model_config::upsert_model(a, payload),
-    }
+        use agent_model_config::ModelConfigAgent;
+        match ModelConfigAgent::parse(&agent)? {
+            ModelConfigAgent::Opencode => opencode_config::upsert_model(payload),
+            ModelConfigAgent::MinimaxCode => minimax_model_config::upsert_model(payload),
+            a => pi_model_config::upsert_model(a, payload),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1016,15 +1038,22 @@ async fn delete_agent_model(
     provider_id: String,
     model_id: String,
 ) -> Result<opencode_config::AgentActionResult, String> {
-    let _guard = provider_sync::lock()?;
-    if db::agent_target_source(&agent, &provider_id)?.is_some() {
-        return Err("绑定模型请在供应商管理中删除".into());
-    }
-    use agent_model_config::ModelConfigAgent;
-    match ModelConfigAgent::parse(&agent)? {
-        ModelConfigAgent::Opencode => opencode_config::delete_model(provider_id, model_id),
-        a => pi_model_config::delete_model(a, provider_id, model_id),
-    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = provider_sync::lock()?;
+        if db::agent_target_source(&agent, &provider_id)?.is_some() {
+            return Err("绑定模型请在供应商管理中删除".into());
+        }
+        use agent_model_config::ModelConfigAgent;
+        match ModelConfigAgent::parse(&agent)? {
+            ModelConfigAgent::Opencode => opencode_config::delete_model(provider_id, model_id),
+            ModelConfigAgent::MinimaxCode => {
+                minimax_model_config::delete_model(provider_id, model_id)
+            }
+            a => pi_model_config::delete_model(a, provider_id, model_id),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1032,6 +1061,7 @@ async fn get_agent_provider_secret(agent: String, provider_id: String) -> Result
     use agent_model_config::ModelConfigAgent;
     match ModelConfigAgent::parse(&agent)? {
         ModelConfigAgent::Opencode => opencode_config::get_provider_secret(provider_id),
+        ModelConfigAgent::MinimaxCode => minimax_model_config::get_provider_secret(provider_id),
         a => pi_model_config::get_provider_secret(a, provider_id),
     }
 }
@@ -1042,15 +1072,24 @@ async fn set_agent_provider_secret(
     provider_id: String,
     api_key: String,
 ) -> Result<opencode_config::AgentActionResult, String> {
-    let _guard = provider_sync::lock()?;
-    if db::agent_target_source(&agent, &provider_id)?.is_some() {
-        return Err("绑定供应商凭据请在供应商管理中修改".into());
-    }
-    use agent_model_config::ModelConfigAgent;
-    match ModelConfigAgent::parse(&agent)? {
-        ModelConfigAgent::Opencode => opencode_config::set_provider_secret(provider_id, api_key),
-        a => pi_model_config::set_provider_secret(a, provider_id, api_key),
-    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = provider_sync::lock()?;
+        if db::agent_target_source(&agent, &provider_id)?.is_some() {
+            return Err("绑定供应商凭据请在供应商管理中修改".into());
+        }
+        use agent_model_config::ModelConfigAgent;
+        match ModelConfigAgent::parse(&agent)? {
+            ModelConfigAgent::Opencode => {
+                opencode_config::set_provider_secret(provider_id, api_key)
+            }
+            ModelConfigAgent::MinimaxCode => {
+                minimax_model_config::set_provider_secret(provider_id, api_key)
+            }
+            a => pi_model_config::set_provider_secret(a, provider_id, api_key),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1078,6 +1117,7 @@ async fn reveal_agent_model_config(
     use agent_model_config::ModelConfigAgent;
     match ModelConfigAgent::parse(&agent)? {
         ModelConfigAgent::Opencode => opencode_config::reveal_config(),
+        ModelConfigAgent::MinimaxCode => minimax_model_config::reveal_config(),
         a => pi_model_config::reveal_config(a),
     }
 }

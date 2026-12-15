@@ -30,7 +30,7 @@
 >   最新 npm 版本 `@oh-my-pi/pi-coding-agent@18.17.0`（2026-11-06）
 > - 2026-12-15：新增 §13「MiniMax Code」——注册身份、安装发现（CLI `mcode` 与 Desktop App）、
 >   `~/.minimax` 配置根、主配置 `config.yaml` 打开、全局 MCP（同名条目保留未知字段）、全局 Skills
->   （`SKILL.md` 必须是普通文件）、项目级骨架；不含模型配置（见 `add-minimax-code-model-config`）
+>   （`SKILL.md` 必须是普通文件）、项目级骨架与模型配置（§13.5，`custom_provider` / `defaultModel`）
 > - 2026-11-10：新增 §12「TRAE CN / Qoder CN」——注册表、全局 MCP / Skills / 提示词、
 >   项目级骨架与项目 MCP 均已实现（v0.7.0）；TRAE 的全局 MCP 使用新增的
 >   `McpPath::AppUserData` 解析到平台应用数据目录。
@@ -849,12 +849,35 @@ MiniMax Code 的条目带 App 写入的扩展字段（`enabled` / `description` 
 |---|---|---|---|---|---|
 | `minimax-code` | `AGENTS.md` | `.minimax` | false（原生读 `.agents/skills`） | `.mcp.json`（仓库根，与 `claude-code` 共用） | `JsonMcpServers`（保留未知字段） |
 
-### 13.5 限制
+### 13.5 模型配置（`minimax_model_config.rs`）
+
+模型配置页的 MiniMax Code Tab 只读写 `~/.minimax/config.yaml`：
+
+| Octopus 字段 | `config.yaml` 路径 | 说明 |
+|---|---|---|
+| 供应商 | `custom_provider.<provider-id>` | `name` / `kind`（新建固定 `custom`，编辑保留原值，缺失才补）/ `enabled`（新建 `true`，编辑保留原值）/ `api` / `options.baseURL` / `options.apiKey` |
+| 协议 `api` | `custom_provider.<id>.api` | 写入 `anthropic-messages` / `openai-completions` / `openai-responses` / `google-generative-ai`；缺失时按官方默认 `anthropic-messages` 读取 |
+| 模型 | `custom_provider.<id>.models.<modelId>` | **按模型 ID 做 key 的 map**（ID 里的 `/` 原样保留）；`name` / `limit.context` / `limit.output`（正整数，不写 `"128K"` 这类字符串）/ `modalities.input` / `modalities.output` / `reasoning` / `tool_call` |
+| 未建模字段 | 同一供应商 / 模型条目的其余键 | `enabled`、`thinking`、`capabilities`、`compat`、模型级 `headers`、供应商级 `model_order`、`options.headers`、`options.apiKeys`、`options.authMode` 等进 `extra_options` 原样往返 |
+| 默认模型 | 顶层 `defaultModel` | `provider-id/model-id`（可带 `#variant`）；清除时移除该键，`defaultModelVariant` 等其它顶层键不动 |
+| 第二模型槽位 | 无 | `small_model_supported: false`，前端不展示 |
+
+- **不动官方与托管配置**：只改 `custom_provider` 与顶层 `defaultModel`；托管树 `provider` 与官方 `minimax_api` 段只读。
+- **保留键**：`minimax`、`minimax_api`、`openai-codex`、`provider`、`custom_provider` 不能作为供应商 ID，保存直接报中文错误且不写文件；供应商 ID 也不能含空格或 `/`。
+- **密钥**：明文在 `options.apiKey`；列表 DTO 只回传 `hasApiKey` / `apiKeySource`，明文走 `get_agent_provider_secret` 按需读取。
+- **写入安全**：临时文件 + rename 原子替换，POSIX 上收紧为 0600；写入前检查 mcode 的 `config.yaml.lock`，锁存在且 mtime 新鲜（< 10s，与 proper-lockfile 默认 stale 一致）时重试 20 次 × 25ms 后返回「MiniMax Code 正在写入配置，请稍后重试；若 mcode 已退出，可删除锁 <路径>」，本次不写入；超过 stale 阈值的陈旧锁（mcode 崩溃残留）不阻塞写入。不抢锁、不实现 proper-lockfile 的完整语义，检查与 rename 之间仍有极短竞态。
+- **值树保真**：读写用 `serde_yaml::Value` / `Mapping`，键顺序、键类型（数字/布尔键）与 tag 原样保留；未知键在 `extra_options` 往返时若值未变，仍写回原 YAML 值（不会被 JSON 投影抹掉类型）。
+- **前端**：模态是自由列表（不按 Pi 家族收窄成 text/image），`tool_call` 可编辑；MiniMax schema 没有 `limit.input`，前端不展示该输入框。
+- **已知限制**：YAML 注释与原始排版不保留（与 Oh-My-Pi 的 YAML 写入一致）；`limit_input` 在 MiniMax schema 无对应键，读取恒为空、写入忽略。
+- **不建模**：`MINIMAX_DATA_DIR` / `MAVIS_DATA_DIR` / `--profile` 数据目录覆盖、OAuth 登录态、`minimax_api` 与托管 `provider` 的可视化编辑。
+- **同步与备份**：`provider_sync` 支持绑定、同步模型集合、设置默认模型与解绑（解绑只删 `custom_provider.<id>`，不动 `provider`、`minimax_api` 与顶层 `defaultModel`）；`google-generative-ai` 可读写，但供应商绑定只覆盖三种既有协议。**不参与启动时的旧配置绑定自动迁移**（`migrate_bindings` 名单不含 minimax-code）：按 baseURL 自动绑定会在用户无操作时整文件重写用户手写的 YAML，所以只支持在模型配置页显式绑定。备份把 `~/.minimax/config.yaml` 纳入 MiniMax Code 单元并标记为含密钥文件。
+
+### 13.6 限制
 
 - 只识别默认数据根 `~/.minimax`：设置 `MINIMAX_DATA_DIR` / `MAVIS_DATA_DIR` 或用 `--profile`
   （`~/.minimax-<name>`）的用户，Octopus 仍读写默认路径。
 - 不接入项目 `hooks.json`，不新增 `streamable-http` 传输选项（`http` 已被本地配置接受）。
 - 技能列表只扫 `~/.minimax/skills`：MiniMax Code 还会兼容读取 `~/.claude/skills`、
   `~/.codex/skills`、`~/.agents/skills`，那些目录里的技能生效但不在 MiniMax Code 名下显示。
-- 模型配置读写不在本次范围（见 `add-minimax-code-model-config`）。
+- 模型配置只读写 `custom_provider` 与顶层 `defaultModel`（见 §13.5），不管理官方模型与登录态。
 - 前端无官方单色图标资源，`AGENT_PROJECT_INFOS` 只登记条目，图标走缩写回退。

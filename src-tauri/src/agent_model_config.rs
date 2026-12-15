@@ -3,6 +3,7 @@
 //! - `opencode` → `opencode_config`（`~/.config/opencode/opencode.json(c)`）
 //! - `pi` / `oh-my-pi` / `omo` → `pi_model_config`（`~/.pi/agent/models.json` /
 //!   `~/.omp/agent/models.yml` / `~/.omo/agent/models.json`）
+//! - `minimax-code` → `minimax_model_config`（`~/.minimax/config.yaml`）
 //!
 //! DTO 与 models.dev 目录能力统一放在 `opencode_config`，供各后端共享。
 
@@ -13,6 +14,7 @@ pub enum ModelConfigAgent {
     Pi,
     OhMyPi,
     Omo,
+    MinimaxCode,
 }
 
 impl ModelConfigAgent {
@@ -23,6 +25,7 @@ impl ModelConfigAgent {
             "pi" => Ok(Self::Pi),
             "oh-my-pi" | "omp" => Ok(Self::OhMyPi),
             "omo" => Ok(Self::Omo),
+            "minimax-code" => Ok(Self::MinimaxCode),
             other => Err(format!("未知的模型配置 Agent: {other}")),
         }
     }
@@ -34,6 +37,7 @@ impl ModelConfigAgent {
             Self::Pi => "pi",
             Self::OhMyPi => "oh-my-pi",
             Self::Omo => "omo",
+            Self::MinimaxCode => "minimax-code",
         }
     }
 }
@@ -61,6 +65,11 @@ mod tests {
             ModelConfigAgent::parse("omo").unwrap(),
             ModelConfigAgent::Omo
         );
+        assert_eq!(
+            ModelConfigAgent::parse("minimax-code").unwrap(),
+            ModelConfigAgent::MinimaxCode
+        );
+        assert_eq!(ModelConfigAgent::MinimaxCode.id(), "minimax-code");
         assert!(ModelConfigAgent::parse("codex").is_err());
     }
 }

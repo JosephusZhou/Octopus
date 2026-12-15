@@ -328,6 +328,110 @@ describe("模型配置页的绑定交互", () => {
   });
 });
 
+describe("MiniMax Code 模型配置入口", () => {
+  it("已安装时展示配置且不显示第二模型槽位", async () => {
+    render(<ModelConfigAgentPage agent="minimax-code" />);
+    await screen.findByText("本地供应商");
+    fireEvent.click(screen.getByRole("button", { name: "设置默认模型" }));
+    const modal = visibleModal();
+    expect(modal.querySelector("#oc-default-model")).not.toBeNull();
+    expect(modal.querySelector("#oc-small-model")).toBeNull();
+  });
+
+  it("协议下拉包含 MiniMax Code 支持的四个 api 值", async () => {
+    render(<ModelConfigAgentPage agent="minimax-code" />);
+    await screen.findByText("本地供应商");
+    fireEvent.click(document.querySelector<HTMLButtonElement>('[data-tooltip="添加供应商"]')!);
+    const modal = visibleModal();
+    fireEvent.click(modal.querySelector<HTMLElement>("#oc-api-format")!);
+    await screen.findByRole("option", { name: "Google Generative AI" });
+    const options = [...document.querySelectorAll('[role="option"]')].map(
+      (o) => o.textContent?.trim() ?? "",
+    );
+    expect(options).toHaveLength(4);
+    for (const label of [
+      "OpenAI Responses",
+      "OpenAI Chat Completions",
+      "Anthropic Messages",
+      "Google Generative AI",
+    ]) {
+      expect(options.some((option) => option.startsWith(label))).toBe(true);
+    }
+  });
+
+  it("模型编辑保留自由输入模态与 tool_call，且不展示 limit input", async () => {
+    const original = bridge.invoke!;
+    bridge.invoke = vi.fn(async (cmd, payload) => {
+      if (cmd === "get_agent_model_config") {
+        const view = agentView("minimax-code", false);
+        view.providers[0].models = [
+          {
+            ...model("saved-one"),
+            modalitiesInput: ["text", "image", "pdf"],
+            modalitiesOutput: ["text"],
+            toolCall: true,
+          },
+        ];
+        return view;
+      }
+      return original(cmd, payload);
+    });
+
+    render(<ModelConfigAgentPage agent="minimax-code" />);
+    await screen.findByText("本地供应商");
+    fireEvent.click(
+      document.querySelector<HTMLButtonElement>(".oc-model-chip [data-tooltip='编辑模型']")!,
+    );
+    const modal = visibleModal();
+
+    const group = (label: string) => {
+      const found = [...modal.querySelectorAll<HTMLElement>(".form-group")].find(
+        (el) => el.querySelector(".form-label")?.textContent?.trim() === label,
+      );
+      if (!found) throw new Error(`弹窗里没有「${label}」分组`);
+      return found;
+    };
+    const labels = (label: string) =>
+      [...group(label).querySelectorAll(".ui-check-label")].map((el) => el.textContent);
+    const checked = (label: string) =>
+      [...group(label).querySelectorAll<HTMLInputElement>('input[type="checkbox"]')]
+        .filter((input) => input.checked)
+        .map((input) => input.closest("label")!.querySelector(".ui-check-label")!.textContent);
+
+    // Pi 家族会把输入模态收窄成 text/image；MiniMax 必须给全量选项并原样勾选。
+    expect(labels("输入模态")).toEqual(["text", "image", "pdf", "audio", "video"]);
+    expect(checked("输入模态")).toEqual(["text", "image", "pdf"]);
+    expect(labels("能力标记")).toContain("tool_call");
+    // MiniMax schema 没有 limit.input，不该展示一个填了也没用的输入框。
+    expect(modal.querySelector('input[placeholder="input"]')).toBeNull();
+
+    fireEvent.click(within(modal).getByRole("button", { name: "保存" }));
+    await waitFor(() =>
+      expect(bridge.calls.some((call) => call.cmd === "upsert_agent_model")).toBe(true),
+    );
+    const call = bridge.calls.find((entry) => entry.cmd === "upsert_agent_model")!;
+    const saved = call.payload.payload as Record<string, unknown>;
+    expect(saved.modalitiesInput).toEqual(["text", "image", "pdf"]);
+    expect(saved.toolCall).toBe(true);
+    expect(saved.limitInput).toBeNull();
+  });
+
+  it("未安装时显示未安装提示", async () => {
+    const original = bridge.invoke!;
+    bridge.invoke = vi.fn(async (cmd, payload) => {
+      if (cmd === "get_agent_model_config") {
+        const view = agentView("minimax-code", false);
+        view.installed = false;
+        return view;
+      }
+      return original(cmd, payload);
+    });
+    render(<ModelConfigAgentPage agent="minimax-code" />);
+    await screen.findByText("未检测到 MiniMax Code");
+    expect(screen.getByText(/请先安装 MiniMax Code/)).toBeTruthy();
+  });
+});
+
 async function actResolve() {
   await act(async () => {
     secretHolder!.resolve("late-placeholder");
