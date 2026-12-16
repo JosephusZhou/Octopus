@@ -55,7 +55,7 @@
 | 2 | `claude-code` | Claude Code | `~/.claude`（MCP 主存 `~/.claude.json`，**不**在 `~/.claude/` 内） | false |
 | 3 | `claude-desktop` | Claude Desktop | `~/Library/Application Support/Claude*`（扫描含 `claude_desktop_config.json` 的目录） | true |
 | 4 | `opencode` | OpenCode | `~/.config/opencode` | false |
-| 5 | `antigravity` | Antigravity | `~/.gemini` | false |
+| 5 | `antigravity` | Antigravity | `~/.gemini/config`（官方共享配置目录；根 `~/.gemini` 不做回退） | false |
 | 6 | `workbuddy` | WorkBuddy | `~/.workbuddy` | false |
 | 7 | `pi` | Pi | `~/.pi` | false |
 | 8 | `oh-my-pi` | Oh-My-Pi | `~/.omp` | false |
@@ -132,7 +132,7 @@
 | `claude-code` | `~/.claude/skills` | ✅ |
 | `claude-desktop` | — | ❌（skills 走账户同步，无本地文件目录） |
 | `opencode` | `~/.config/opencode/skills` | ✅ |
-| `antigravity` | `~/.gemini/config/skills`（主）, `~/.gemini/antigravity-cli/skills`（CLI 根，兼容扫描） | ✅ |
+| `antigravity` | `~/.gemini/config/skills`（扫描与写入均仅此一处） | ✅ |
 | `workbuddy` | `~/.workbuddy/skills`（官方文档：用户级路径） | ✅ |
 | `trae-cn` | `~/.trae-cn/skills` | ✅ |
 | `qoder-cn` | `~/.qoder-cn/skills` | ✅ |
@@ -162,7 +162,7 @@
 | `claude-code` | `~/.claude.json` 顶层 `mcpServers` | `ClaudeJsonUser` | `~/.claude/skills` |
 | `claude-desktop` | `~/Library/Application Support/Claude*/claude_desktop_config.json` | `JsonMcpServers` | — |
 | `opencode` | `~/.config/opencode/opencode.{jsonc,json}` | `JsonMcp` | `~/.config/opencode/skills` |
-| `antigravity` | `~/.gemini/config/mcp_config.json` | `JsonAntigravity` | `~/.gemini/config/skills` + `~/.gemini/antigravity-cli/skills` |
+| `antigravity` | `~/.gemini/config/mcp_config.json` | `JsonAntigravity` | `~/.gemini/config/skills` |
 | `workbuddy` | `~/.workbuddy/mcp.json`（无点前缀） | `JsonMcpServers` | `~/.workbuddy/skills` |
 | `trae-cn` | `<应用数据>/Trae CN/User/mcp.json` | `JsonMcpServers` | `~/.trae-cn/skills` |
 | `qoder-cn` | `~/.qoder-cn/settings.json` 顶层 `mcpServers` | `JsonMcpServers` | `~/.qoder-cn/skills` |
@@ -306,7 +306,10 @@ OpenCode 2.x 只认 2.x 字段，写侧约束：
 **性质**：闭源 Google Antigravity App/IDE/CLI（`agy`）；**不是**开源 Gemini CLI（gcli），
 本文不再保留 gcli 的 `settings.json` / `httpUrl` 口径。
 
-**配置根**：`~/.gemini`
+**配置根**：`~/.gemini/config`（App / IDE / CLI 共用的官方共享配置目录；根 `~/.gemini`
+只是 Gemini CLI 时代遗留的兼容位，不登记、不回退）
+
+**主配置**：`~/.gemini/config/config.json`（与 MCP 文件不同路径，Agent 详情页提供独立打开入口）
 
 **MCP**
 
@@ -324,12 +327,40 @@ OpenCode 2.x 只认 2.x 字段，写侧约束：
 
 | 项 | 值 |
 |----|-----|
-| 主写位 | `~/.gemini/config/skills/`（App/IDE 全局） |
-| 兼容扫描 | `~/.gemini/antigravity-cli/skills/`（CLI 根） |
+| 主写位 | `~/.gemini/config/skills/`（扫描与写入均仅此一处） |
 | 项目 | 原生读 `.agents/skills`，不建自建 skills 目录 |
 
-**提示文件**：`AGENTS.md`（全局 `~/.gemini/AGENTS.md`）。GEMINI.md 也会被读取，但
-AgentBuddy 只维护 AGENTS.md，不生成 GEMINI.md 指针。
+不扫描也不写入 `~/.gemini/antigravity-cli/skills`、`~/.gemini/skills`、`~/.agents/skills`。
+旧 CLI 根下已存在的技能不会丢：`0.7.3` 启动升级会把它下面含 `SKILL.md` 的子目录搬进
+`~/.gemini/config/skills`（`skills::migrate_antigravity_cli_skills`，可重复执行、不覆盖同名目录；
+冲突时两边原样保留）。
+
+**提示文件**：`AGENTS.md`（全局 `~/.gemini/config/AGENTS.md`）。GEMINI.md 也会被读取，但
+本应用只维护 AGENTS.md，不生成 GEMINI.md 指针，也不读写 `~/.gemini/GEMINI.md`。
+
+**旧提示词迁移**：根 `~/.gemini/AGENTS.md` 的内容合并进 `~/.gemini/config/AGENTS.md`
+（旧内容在前、空行分隔、不去重），合并成功后删除旧文件；旧内容为空白或已包含在新内容中时
+只删不追加（幂等）。两处触发：启动版本适配步骤（`0.7.3`）与 Agent 扫描。**失败都不阻断**：
+启动步骤只把原因写进日志（数据库缓存目录修正不受影响，版本号照常推进），扫描步骤把原因拼进
+扫描摘要；旧文件在失败时原样保留（先写后删，不丢内容）。
+
+**备份**：`agent:antigravity` 单元只收官方共享配置目录里的配置类数据，不收 CLI 的会话/记忆/二进制。
+白名单由 `backup::antigravity_config_backup_items()` 单点维护，收集与单元估算共用同一份清单：
+
+| 归档路径（相对 `files/agent/antigravity/`） | 源 |
+|----|----|
+| `mcp_config.json` | `~/.gemini/config/mcp_config.json`（注册表 `mcp_config::resolve_mcp_path` 解析） |
+| `skills/**` | `~/.gemini/config/skills`（注册表 `skills_roots`） |
+| `config.json` | `~/.gemini/config/config.json`（含登录态，**按敏感文件登记**） |
+| `AGENTS.md` | `~/.gemini/config/AGENTS.md`（全局提示词） |
+| `hooks.json` | `~/.gemini/config/hooks.json`（自定义 hooks；`hooks.json.bak` 不收） |
+| `projects/**` | `~/.gemini/config/projects`（项目授信，恢复后不必逐项目重新授权） |
+| `legacy-AGENTS.md` | `~/.gemini/AGENTS.md`（尚未迁移的旧提示词，存在时；加前缀避开与新位置的路径冲突） |
+
+**不**收：`~/.gemini/antigravity-cli/**`（`conversations` 会话、`brain` 记忆、`bin`/`builtin`
+二进制、`conversation_summaries.db` 活库且它的 `-wal` 已被 `is_excluded` 排除）、
+`config/node_modules`、`.DS_Store`、`.migrated`。口径与 `is_excluded` 对 Codex
+`sessions`/`history.jsonl` 的处理一致：本应用不备份 Agent 的会话与运行时数据。
 
 ### 5.6 WorkBuddy (`workbuddy`)
 
@@ -649,6 +680,7 @@ if removeFromAgentConfigs:
 |----|------|------|
 | Claude Desktop Skills / MCP | 均走账户同步（Customize > Skills / MCP），无本地文件目录 | MCP 页 `mcp_managed: false`、Skills 页 `skills_supported: false`，均不应用；通配扫描仅作兼容展示 |
 | Antigravity MCP | 闭源 App/IDE/CLI，非 gcli | 只写 `~/.gemini/config/mcp_config.json`（`JsonAntigravity`，**仅 stdio**）；远程 `serverUrl`/oauth 不建模；gcli 的 `settings.json`/`httpUrl` 口径已移除 |
+| Antigravity 配置根 | 官方共享配置目录是 `~/.gemini/config`，根 `~/.gemini` 只是兼容位 | `config_paths` 只登记 `~/.gemini/config`、不回退；Skills 只用 `~/.gemini/config/skills`，旧 CLI 根的技能由 `0.7.3` 启动升级搬进来（不覆盖同名）；启动升级步骤与扫描都会把根 `~/.gemini/AGENTS.md` 合并进 `~/.gemini/config/AGENTS.md` 并删除旧文件；缓存行里的旧配置目录在同一步骤内改写；上述两件文件搬运失败只告警，不阻断版本推进 |
 | WorkBuddy 远程格式 | 官方文档仅披露 stdio 示例；远程 `url`+`headers` 条目默认可加载（已确认） | 按通用 http `url`+`headers` 写 `~/.workbuddy/mcp.json`；`~/.workbuddy/skills` 为官方用户级路径 |
 | Codex Skills | 全局收敛为 `~/.codex/skills` | 扫描与写入均仅使用 `~/.codex/skills`（不再使用 `~/.agents/skills`） |
 | Pi MCP | 内置 `builtin:mcp`（0.99.0 起，1.x 默认开） | 不再依赖社区 pi-mcp-adapter；仅 stdio / streamable HTTP，SSE 按 agent 名拦截 |

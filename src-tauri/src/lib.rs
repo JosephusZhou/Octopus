@@ -143,6 +143,15 @@ async fn write_agent_prompt(
         .map_err(|e| format!("保存全局提示词任务失败: {e}"))?
 }
 
+/// 扫描时兜底执行 Antigravity 旧全局提示词迁移（启动升级步骤之外的第二处触发点）。
+/// 失败只回传原因，不阻断扫描。
+#[tauri::command]
+async fn migrate_antigravity_prompt() -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(agent_open::migrate_antigravity_legacy_prompt)
+        .await
+        .map_err(|e| format!("迁移旧提示词任务失败: {e}"))?
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AgentConfigStat {
@@ -2159,6 +2168,7 @@ pub fn run() {
             open_agent_config_file,
             read_agent_prompt,
             write_agent_prompt,
+            migrate_antigravity_prompt,
             apply_mcp_to_agents,
             remove_mcp_from_agents,
             sniff_mcp_servers,

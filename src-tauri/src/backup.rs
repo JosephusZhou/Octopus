@@ -621,6 +621,33 @@ fn build_generic_agent_unit(
         }
     }
 
+    // antigravity：配置目录收窄到 `~/.gemini/config` 后，注册表没登记的本地主配置、
+    // 全局提示词、hooks 与项目授信仍需在备份内；CLI 数据目录（会话/记忆/二进制）不收。
+    if spec.name == "antigravity" {
+        for item in antigravity_config_backup_items() {
+            let exists = if item.dir {
+                item.source.is_dir()
+            } else {
+                item.source.is_file()
+            };
+            if !exists {
+                continue;
+            }
+            bytes = bytes.saturating_add(if item.dir {
+                dir_size_capped(&item.source)
+            } else {
+                file_size(&item.source)
+            });
+            // 配置目录本身已经进摘要，目录内的文件不再重复列一遍。
+            if !config_dirs.iter().any(|dir| item.source.starts_with(dir)) {
+                paths.push(display_path(&item.source));
+            }
+            if item.secrets {
+                secrets = true;
+            }
+        }
+    }
+
     // claude-desktop special
     if spec.name == "claude-desktop" {
         if let Ok(mcp) = mcp_config::resolve_mcp_path("claude-desktop") {
@@ -702,6 +729,71 @@ fn expand_home(path: &str) -> Option<PathBuf> {
 
 fn display_path(path: &Path) -> String {
     platform::display_path(&path.to_string_lossy())
+}
+
+/// 注册表管不到的单个备份项：源路径 + 归档相对路径（相对 `files/agent/<name>/`）。
+struct AgentBackupItem {
+    source: PathBuf,
+    archive: &'static str,
+    /// `true` 表示按目录递归收集，`false` 表示只收单个文件。
+    dir: bool,
+    /// 是否含密钥：为真时未设口令且未勾选风险确认会拒绝明文上传。
+    secrets: bool,
+}
+
+/// Antigravity 备份白名单：只收官方共享配置目录 `~/.gemini/config` 下的配置文件与
+/// 尚未迁移的根目录旧提示词。
+///
+/// MCP 文件与 Skills 根不在此表内 —— 它们由注册表解析
+/// （`mcp_config::resolve_mcp_path` / `spec.skills_roots`），避免路径写死两处。
+///
+/// **不收 `~/.gemini/antigravity-cli`**：会话（`conversations`）、Agent 记忆（`brain`）、
+/// CLI 二进制（`bin`/`builtin`）与活着的 SQLite（`conversation_summaries.db`，其 WAL 已被
+/// `is_excluded` 排除，拷出来也是缺最新提交的旧快照）都不进备份。这与本项目「不备份 Agent
+/// 会话/历史」的既有口径一致（参见 `is_excluded` 对 Codex `sessions`/`history.jsonl` 的处理）。
+fn antigravity_config_backup_items() -> Vec<AgentBackupItem> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    let config = home.join(".gemini/config");
+    vec![
+        // 本地主配置（本机 0600）：含登录态与首选项，按敏感文件登记。
+        AgentBackupItem {
+            source: config.join("config.json"),
+            archive: "config.json",
+            dir: false,
+            secrets: true,
+        },
+        // 全局提示词：用户手写内容，丢了最不可恢复。
+        AgentBackupItem {
+            source: config.join("AGENTS.md"),
+            archive: "AGENTS.md",
+            dir: false,
+            secrets: false,
+        },
+        // 自定义 hooks（`hooks.json.bak` 是备份残留，不收）。
+        AgentBackupItem {
+            source: config.join("hooks.json"),
+            archive: "hooks.json",
+            dir: false,
+            secrets: false,
+        },
+        // 项目授权/授信记录：收了恢复后不必逐项目重新授信。
+        AgentBackupItem {
+            source: config.join("projects"),
+            archive: "projects",
+            dir: true,
+            secrets: false,
+        },
+        // 尚未迁移的旧全局提示词：迁移失败时它是唯一副本，几十字节，照收。
+        // 归档名加 legacy- 前缀，避开与新位置 `AGENTS.md` 的路径冲突。
+        AgentBackupItem {
+            source: home.join(".gemini/AGENTS.md"),
+            archive: "legacy-AGENTS.md",
+            dir: false,
+            secrets: false,
+        },
+    ]
 }
 
 /// 配置目录之外的 auth.json：OpenCode 存于 `~/.local/share/opencode`；
@@ -2071,7 +2163,31 @@ fn collect_generic_agent(name: &str, out: &mut Vec<FileEntry>, warnings: &mut Ve
         }
     }
 
-    // antigravity skills second root — already handled by first existing skills_roots
+    // antigravity：注册表没登记的配置文件按白名单收；CLI 数据目录（会话/记忆/二进制）不收。
+    if spec.name == "antigravity" {
+        for item in antigravity_config_backup_items() {
+            let archive_path = format!("{}/{}", archive_root, item.archive);
+            if item.dir {
+                push_dir(
+                    out,
+                    &item.source,
+                    &archive_path,
+                    &unit,
+                    item.secrets,
+                    warnings,
+                );
+            } else {
+                push_file(
+                    out,
+                    &item.source,
+                    &archive_path,
+                    &unit,
+                    item.secrets,
+                    warnings,
+                );
+            }
+        }
+    }
 }
 
 fn push_file(
@@ -2265,6 +2381,11 @@ mod tests {
 
     /// 备份测试的 HOME / XDG 沙箱：构造时设置环境变量，Drop 时恢复并清理，
     /// 断言失败 panic 也不会把临时 HOME 留给后续测试。
+    ///
+    /// 仅限非 Windows：沙箱只改 `HOME`，而 `dirs` 5.x 在 Windows 上走
+    /// `SHGetKnownFolderPath(FOLDERID_Profile)`，根本不看 `HOME`，
+    /// 依赖它的用例在 Windows 上会去真实用户目录找文件而必挂。
+    #[cfg(not(windows))]
     struct TempHomeEnv {
         base: PathBuf,
         prev_home: Option<std::ffi::OsString>,
@@ -2272,6 +2393,7 @@ mod tests {
         _guard: MutexGuard<'static, ()>,
     }
 
+    #[cfg(not(windows))]
     impl TempHomeEnv {
         fn new(name: &str) -> Self {
             let guard = crate::config::lock_home_for_test();
@@ -2298,6 +2420,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
     impl Drop for TempHomeEnv {
         fn drop(&mut self) {
             match self.prev_home.take() {
@@ -2406,6 +2529,7 @@ mod tests {
         assert_eq!(unit.path_summary, display_path(&mcp));
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn minimax_code_config_yaml_is_collected_as_secret() {
         let env = TempHomeEnv::new("octopus-backup-minimax");
@@ -2434,6 +2558,155 @@ mod tests {
         assert_eq!(
             expand_origin_path(&entry.origin).unwrap(),
             env.base.join(".minimax/config.yaml")
+        );
+    }
+
+    /// 配置目录收窄到 `~/.gemini/config` 后，备份范围按白名单走：配置文件与旧提示词都算体积，
+    /// CLI 数据目录（会话/记忆/二进制）一律不计。
+    #[cfg(not(windows))]
+    #[test]
+    fn antigravity_unit_covers_config_files_only() {
+        let env = TempHomeEnv::new("octopus-backup-antigravity");
+        let config_dir = env.base.join(".gemini/config");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::write(config_dir.join("config.json"), "{}\n").unwrap();
+        fs::write(config_dir.join("hooks.json"), "{\"hooks\":[]}\n").unwrap();
+        let legacy_prompt = env.base.join(".gemini/AGENTS.md");
+        fs::write(&legacy_prompt, "旧规则\n").unwrap();
+        // CLI 目录里放一个“会话”，既不该被统计也不该出现在摘要里。
+        let cli_dir = env.base.join(".gemini/antigravity-cli");
+        fs::create_dir_all(cli_dir.join("conversations")).unwrap();
+        fs::write(cli_dir.join("conversations/big.json"), "x".repeat(4096)).unwrap();
+
+        let spec = crate::agents::find("antigravity").expect("antigravity spec");
+        let unit = build_generic_agent_unit("antigravity", "Antigravity", spec, true, None);
+        assert!(unit.available);
+        assert!(
+            unit.path_summary.contains(&display_path(&legacy_prompt)),
+            "{}",
+            unit.path_summary
+        );
+        assert!(
+            !unit.path_summary.contains(&display_path(&cli_dir)),
+            "CLI 目录不该出现在摘要里: {}",
+            unit.path_summary
+        );
+        // config.json 含登录态 → 单元必须标记为含密钥。
+        assert!(unit.contains_secrets);
+        // 体积只算白名单里真实存在的文件（不包含同目录下的 CLI 会话）。
+        let expected: u64 = ["config.json", "hooks.json"]
+            .iter()
+            .map(|name| fs::metadata(config_dir.join(name)).unwrap().len())
+            .sum::<u64>()
+            + fs::metadata(&legacy_prompt).unwrap().len();
+        assert_eq!(unit.estimated_bytes, expected);
+    }
+
+    /// 打包时只收白名单里的配置类文件，CLI 的会话/记忆/binary 一个都不进包。
+    #[cfg(not(windows))]
+    #[test]
+    fn antigravity_collects_config_files_not_cli_data() {
+        let env = TempHomeEnv::new("octopus-backup-antigravity-collect");
+        let config_dir = env.base.join(".gemini/config");
+        fs::create_dir_all(config_dir.join("projects")).unwrap();
+        fs::write(config_dir.join("config.json"), "{}\n").unwrap();
+        fs::write(config_dir.join("mcp_config.json"), "{\"mcpServers\":{}}\n").unwrap();
+        fs::write(config_dir.join("AGENTS.md"), "# 全局\n").unwrap();
+        fs::write(config_dir.join("hooks.json"), "{\"hooks\":[]}\n").unwrap();
+        fs::write(config_dir.join("projects/p1.json"), "{}\n").unwrap();
+        // 不该进包的垃圾：CLI 会话、Agent 记忆、活 SQLite、备份残留。
+        let cli_dir = env.base.join(".gemini/antigravity-cli");
+        fs::create_dir_all(cli_dir.join("conversations")).unwrap();
+        fs::write(cli_dir.join("conversations/c1.json"), "{}").unwrap();
+        fs::write(cli_dir.join("conversation_summaries.db"), "db").unwrap();
+        fs::write(config_dir.join("hooks.json.bak"), "bak").unwrap();
+        let legacy_prompt = env.base.join(".gemini/AGENTS.md");
+        fs::write(&legacy_prompt, "旧规则\n").unwrap();
+
+        let mut out = Vec::new();
+        let mut warnings = Vec::new();
+        collect_generic_agent("antigravity", &mut out, &mut warnings);
+
+        let find = |archive: &str| {
+            out.iter()
+                .find(|e| e.archive_path == archive)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "缺少归档条目 {archive}，实际：{:?}",
+                        out.iter()
+                            .map(|e| e.archive_path.clone())
+                            .collect::<Vec<_>>()
+                    )
+                })
+        };
+
+        // 主配置含登录态：必须按敏感文件登记，否则会被明文上传。
+        let config_entry = find("files/agent/antigravity/config.json");
+        assert!(config_entry.secrets);
+        assert_eq!(config_entry.unit_id, "agent:antigravity");
+        assert_eq!(config_entry.source, config_dir.join("config.json"));
+
+        assert_eq!(
+            find("files/agent/antigravity/mcp_config.json").source,
+            config_dir.join("mcp_config.json")
+        );
+        assert!(!find("files/agent/antigravity/AGENTS.md").secrets);
+        assert!(!find("files/agent/antigravity/hooks.json").secrets);
+        assert_eq!(
+            find("files/agent/antigravity/projects/p1.json").source,
+            config_dir.join("projects/p1.json")
+        );
+        // 旧提示词归档名带 legacy- 前缀，避免与新位置的 AGENTS.md 撞路径。
+        assert_eq!(
+            find("files/agent/antigravity/legacy-AGENTS.md").source,
+            legacy_prompt
+        );
+
+        // CLI 数据与 .bak 残留一个都不能进包。
+        for entry in &out {
+            assert!(
+                !entry.archive_path.contains("antigravity-cli"),
+                "CLI 数据不该被收集: {}",
+                entry.archive_path
+            );
+            assert!(
+                !entry.archive_path.ends_with(".bak"),
+                "备份残留不该被收集: {}",
+                entry.archive_path
+            );
+        }
+        assert!(
+            !out.iter()
+                .any(|e| e.source == cli_dir.join("conversation_summaries.db")),
+            "活 SQLite 不该被收集"
+        );
+        // 恢复按 manifest origin 写回，白名单条目也要能还原成真实路径。
+        assert_eq!(
+            expand_origin_path(&find("files/agent/antigravity/legacy-AGENTS.md").origin).unwrap(),
+            legacy_prompt
+        );
+    }
+
+    /// 白名单路径都不存在时不产生任何条目。
+    #[cfg(not(windows))]
+    #[test]
+    fn antigravity_backup_items_absent_are_not_collected() {
+        let _env = TempHomeEnv::new("octopus-backup-antigravity-absent");
+
+        let mut out = Vec::new();
+        let mut warnings = Vec::new();
+        collect_generic_agent("antigravity", &mut out, &mut warnings);
+
+        let spec = crate::agents::find("antigravity").expect("antigravity spec");
+        let unit = build_generic_agent_unit("antigravity", "Antigravity", spec, false, None);
+        assert_eq!(unit.estimated_bytes, 0);
+        assert!(
+            out.iter()
+                .all(|e| !e.archive_path.starts_with("files/agent/antigravity/")),
+            "{:?}",
+            out.iter()
+                .map(|e| e.archive_path.clone())
+                .collect::<Vec<_>>()
         );
     }
 

@@ -384,6 +384,59 @@ pub fn load_agents() -> Result<Vec<SniffResult>, String> {
     Ok(agents)
 }
 
+/// 把指定 agent 缓存行里等于 `from` 的配置目录改写为 `to`（两侧都按 home 展开后比较），
+/// 并去掉改写后可能出现的重复项。返回改写的条目数；缓存行不存在或无匹配项时返回 0。
+///
+/// `resolve_config_dir` 优先读缓存行，注册表改路径后必须同步修正缓存，
+/// 否则已装用户界面继续显示旧目录。
+pub fn rewrite_agent_config_dir(agent: &str, from: &str, to: &str) -> Result<usize, String> {
+    let conn = get_connection()?;
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT config_dirs FROM agents WHERE name = ?1",
+            params![agent],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("Failed to read agent config dirs: {e}"))?;
+    let Some(raw) = raw else {
+        return Ok(0);
+    };
+
+    // 解析失败不能当成“没有匹配项”静默跳过：那会保留旧目录且不留任何痕迹。
+    let dirs: Vec<String> = serde_json::from_str(&raw).map_err(|e| {
+        format!("agent {agent} 的 config_dirs 缓存无法解析（无法改写配置目录）: {e}")
+    })?;
+    let from_abs = crate::platform::expand_tilde_lossy(from);
+    let to_abs = crate::platform::expand_tilde_lossy(to);
+
+    let mut changed = 0usize;
+    let mut next: Vec<String> = Vec::with_capacity(dirs.len());
+    for dir in dirs {
+        let rewritten = if crate::platform::expand_tilde_lossy(&dir) == from_abs {
+            changed += 1;
+            to_abs.clone()
+        } else {
+            dir
+        };
+        if !next.contains(&rewritten) {
+            next.push(rewritten);
+        }
+    }
+    if changed == 0 {
+        return Ok(0);
+    }
+
+    let json = serde_json::to_string(&next)
+        .map_err(|e| format!("Failed to serialize agent config dirs: {e}"))?;
+    conn.execute(
+        "UPDATE agents SET config_dirs = ?1 WHERE name = ?2",
+        params![json, agent],
+    )
+    .map_err(|e| format!("Failed to update agent config dirs: {e}"))?;
+    Ok(changed)
+}
+
 /* ===== MCP servers persistence ===== */
 
 fn row_to_mcp(row: &rusqlite::Row<'_>) -> rusqlite::Result<McpServerRecord> {

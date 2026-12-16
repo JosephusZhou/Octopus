@@ -165,8 +165,51 @@ fn migrate_v_0_7_2(_root: &mut Value) -> Result<(), String> {
     Ok(())
 }
 
+/// 0.7.3：Antigravity 配置目录收窄到官方共享配置目录 `~/.gemini/config`。
+///
+/// 顺序固定：**先修数据库缓存，再做两件可选的文件搬运**。
+///
+/// - 修正数据库缓存行里等于 `~/.gemini` 的配置目录：`resolve_config_dir` 优先读缓存，
+///   不改写会让已装用户继续看到旧目录、并继续把旧位置的 `AGENTS.md` 当全局提示词。
+///   这是功能依赖，失败必须返回 Err（下次启动重试）。
+/// - 把旧 CLI 根的技能目录搬到 `~/.gemini/config/skills`
+///   （`skills::migrate_antigravity_cli_skills`，幂等、不覆盖）。
+/// - 把旧位置 `~/.gemini/AGENTS.md` 的全局提示词合并进 `~/.gemini/config/AGENTS.md` 并删除旧文件
+///   （`agent_open::migrate_antigravity_legacy_prompt`，幂等）。
+///
+/// 后两件是**尽力而为**：坏了只告警，不返回 Err。否则一个可选文件的权限/编码问题
+/// 会让版本号永远停在旧值、并连带堵死后续所有版本的适配步骤。
+fn migrate_v_0_7_3(_root: &mut Value) -> Result<(), String> {
+    let rewritten =
+        crate::db::rewrite_agent_config_dir("antigravity", "~/.gemini", "~/.gemini/config")?;
+    if rewritten > 0 {
+        eprintln!(
+            "[octopus] 配置升级：Antigravity 缓存配置目录改写为 ~/.gemini/config（{rewritten} 条）"
+        );
+    }
+
+    match crate::skills::migrate_antigravity_cli_skills() {
+        Ok(report) if !report.moved.is_empty() || !report.skipped.is_empty() => eprintln!(
+            "[octopus] 配置升级：Antigravity CLI 技能迁移到 ~/.gemini/config/skills（搬 {} 个，跳过 {} 个）",
+            report.moved.len(),
+            report.skipped.len()
+        ),
+        Ok(_) => {}
+        Err(err) => eprintln!("[octopus] 配置升级：Antigravity CLI 技能迁移未完成，已跳过：{err}"),
+    }
+
+    match crate::agent_open::migrate_antigravity_legacy_prompt() {
+        Ok(true) => eprintln!(
+            "[octopus] 配置升级：Antigravity 旧全局提示词已合并到 ~/.gemini/config/AGENTS.md"
+        ),
+        Ok(false) => {}
+        Err(err) => eprintln!("[octopus] 配置升级：Antigravity 旧提示词迁移未完成，已跳过：{err}"),
+    }
+    Ok(())
+}
+
 /// 适配步骤注册表：**必须按版本升序排列**。
-/// 当前登记的适配版本为 0.3.0、0.4.0、0.7.2；新增适配版本时，在末尾追加 `UpgradeStep`
+/// 当前登记的适配版本为 0.3.0、0.4.0、0.7.2、0.7.3；新增适配版本时，在末尾追加 `UpgradeStep`
 /// 并实现对应的 `migrate_v_*` 函数（版本号必须是真实发布的版本）。
 pub fn upgrade_steps() -> &'static [UpgradeStep] {
     let steps: &'static [UpgradeStep] = &[
@@ -181,6 +224,10 @@ pub fn upgrade_steps() -> &'static [UpgradeStep] {
         UpgradeStep {
             version: "0.7.2",
             apply: migrate_v_0_7_2,
+        },
+        UpgradeStep {
+            version: "0.7.3",
+            apply: migrate_v_0_7_3,
         },
     ];
     // 适配步骤必须登记在基石版本（BASELINE_VERSION）之后；
@@ -266,11 +313,12 @@ mod tests {
     fn steps_start_after_baseline_and_are_ascending() {
         use std::cmp::Ordering;
         let steps = upgrade_steps();
-        // 当前登记 0.3.0、0.4.0、0.7.2 三个适配版本
-        assert_eq!(steps.len(), 3);
+        // 当前登记 0.3.0、0.4.0、0.7.2、0.7.3 四个适配版本
+        assert_eq!(steps.len(), 4);
         assert_eq!(steps[0].version, "0.3.0");
         assert_eq!(steps[1].version, "0.4.0");
         assert_eq!(steps[2].version, "0.7.2");
+        assert_eq!(steps[3].version, "0.7.3");
         // 首个步骤版本必须高于基石版本（0.2.1 之后才引入适配机制）
         assert_eq!(
             crate::config::compare_versions(steps[0].version, BASELINE_VERSION),
@@ -328,6 +376,183 @@ mod tests {
         let _ = fs::remove_dir_all(&home);
     }
 
+    /// 端到端验证：存量 0.7.2 的 config 启动后会执行 0.7.3 的 Antigravity 迁移：
+    /// 旧提示词合并进共享配置目录、旧文件删除、缓存行配置目录改写；重试不重复追加。
+    #[cfg(not(windows))]
+    #[test]
+    fn startup_upgrade_runs_antigravity_prompt_migration() {
+        let _guard = crate::config::lock_home_for_test();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let home = std::env::temp_dir().join(format!("octopus-upgrade-ag-{nonce}"));
+        fs::create_dir_all(&home).unwrap();
+        let prev_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &home);
+
+        let app = home.join(".octopus");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(app.join("config.json"), "{\"version\":\"0.7.2\"}\n").unwrap();
+
+        let gemini = home.join(".gemini");
+        fs::create_dir_all(gemini.join("config")).unwrap();
+        fs::write(gemini.join("AGENTS.md"), "旧规则\n").unwrap();
+        fs::write(gemini.join("config/AGENTS.md"), "新规则\n").unwrap();
+        // 缓存行仍是旧配置目录（resolve_config_dir 优先读缓存），本步骤必须一并改写。
+        crate::db::save_agents(&[crate::sniff::SniffResult {
+            name: String::from("antigravity"),
+            display_name: String::from("Antigravity"),
+            icon: String::from("Ag"),
+            found: true,
+            install_paths: vec![],
+            config_dirs: vec![crate::platform::expand_tilde_lossy("~/.gemini")],
+        }])
+        .unwrap();
+
+        crate::config::run_startup_config_upgrade().unwrap();
+
+        assert!(!gemini.join("AGENTS.md").exists());
+        assert_eq!(
+            fs::read_to_string(gemini.join("config/AGENTS.md")).unwrap(),
+            "旧规则\n\n新规则\n"
+        );
+        let rows = crate::db::load_agents().unwrap();
+        let row = rows.iter().find(|a| a.name == "antigravity").unwrap();
+        assert_eq!(
+            row.config_dirs,
+            vec![crate::platform::expand_tilde_lossy("~/.gemini/config")]
+        );
+        let raw = fs::read_to_string(app.join("config.json")).unwrap();
+        let root: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            root["version"],
+            serde_json::json!(crate::config::current_version())
+        );
+
+        // 重试（模拟上次写成功但删失败 / 升级被中断）：旧内容已在共享目录里，不得重复追加。
+        fs::write(gemini.join("AGENTS.md"), "旧规则\n").unwrap();
+        fs::write(app.join("config.json"), "{\"version\":\"0.7.2\"}\n").unwrap();
+        crate::config::run_startup_config_upgrade().unwrap();
+
+        assert!(!gemini.join("AGENTS.md").exists());
+        assert_eq!(
+            fs::read_to_string(gemini.join("config/AGENTS.md")).unwrap(),
+            "旧规则\n\n新规则\n"
+        );
+
+        match prev_home {
+            Some(h) => std::env::set_var("HOME", h),
+            None => std::env::remove_var("HOME"),
+        }
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// 旧提示词迁移失败（权限/编码类故障）不得阻断版本推进，
+    /// 也不能把同一版本里已经修好的数据库缓存目录一起拖累掉。
+    #[cfg(not(windows))]
+    #[test]
+    fn antigravity_prompt_migration_failure_does_not_block_upgrade() {
+        let _guard = crate::config::lock_home_for_test();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let home = std::env::temp_dir().join(format!("octopus-upgrade-ag-fail-{nonce}"));
+        fs::create_dir_all(&home).unwrap();
+        let prev_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &home);
+
+        let app = home.join(".octopus");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(app.join("config.json"), "{\"version\":\"0.7.2\"}\n").unwrap();
+
+        let gemini = home.join(".gemini");
+        fs::create_dir_all(gemini.join("config")).unwrap();
+        fs::write(gemini.join("AGENTS.md"), "旧规则\n").unwrap();
+        // 新位置是目录：读取必然失败，等价于权限/非 UTF-8 这类“迁移不了”的现场。
+        fs::create_dir_all(gemini.join("config/AGENTS.md")).unwrap();
+        crate::db::save_agents(&[crate::sniff::SniffResult {
+            name: String::from("antigravity"),
+            display_name: String::from("Antigravity"),
+            icon: String::from("Ag"),
+            found: true,
+            install_paths: vec![],
+            config_dirs: vec![crate::platform::expand_tilde_lossy("~/.gemini")],
+        }])
+        .unwrap();
+
+        // 可选项迁移失败不得让整轮升级返回 Err（否则版本号永远停在旧值，
+        // 后续所有版本的适配步骤也会被永久堵死）。
+        crate::config::run_startup_config_upgrade().unwrap();
+
+        // 功能依赖的数据库缓存照样被修正。
+        let rows = crate::db::load_agents().unwrap();
+        let row = rows.iter().find(|a| a.name == "antigravity").unwrap();
+        assert_eq!(
+            row.config_dirs,
+            vec![crate::platform::expand_tilde_lossy("~/.gemini/config")]
+        );
+        // 先写后删：迁移失败时旧提示词原样保留，不丢内容。
+        assert_eq!(
+            fs::read_to_string(gemini.join("AGENTS.md")).unwrap(),
+            "旧规则\n"
+        );
+        // 版本号正常推进到运行版本。
+        let raw = fs::read_to_string(app.join("config.json")).unwrap();
+        let root: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            root["version"],
+            serde_json::json!(crate::config::current_version())
+        );
+
+        match prev_home {
+            Some(h) => std::env::set_var("HOME", h),
+            None => std::env::remove_var("HOME"),
+        }
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// 端到端：0.7.3 会把旧 CLI 根 `~/.gemini/antigravity-cli/skills` 下的技能
+    /// 搬进官方共享配置目录（Skills 根收敛后旧根不再扫描，不搬等于技能消失）。
+    #[cfg(not(windows))]
+    #[test]
+    fn startup_upgrade_moves_antigravity_cli_skills() {
+        let _guard = crate::config::lock_home_for_test();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let home = std::env::temp_dir().join(format!("octopus-upgrade-ag-skill-{nonce}"));
+        fs::create_dir_all(&home).unwrap();
+        let prev_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &home);
+
+        let app = home.join(".octopus");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(app.join("config.json"), "{\"version\":\"0.7.2\"}\n").unwrap();
+
+        let gemini = home.join(".gemini");
+        let legacy_skill = gemini.join("antigravity-cli/skills/legacy-skill");
+        fs::create_dir_all(&legacy_skill).unwrap();
+        fs::write(
+            legacy_skill.join("SKILL.md"),
+            "---\nname: legacy-skill\n---\n# legacy\n",
+        )
+        .unwrap();
+
+        crate::config::run_startup_config_upgrade().unwrap();
+
+        assert!(gemini.join("config/skills/legacy-skill/SKILL.md").is_file());
+        assert!(!legacy_skill.exists());
+
+        match prev_home {
+            Some(h) => std::env::set_var("HOME", h),
+            None => std::env::remove_var("HOME"),
+        }
+        let _ = fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn pending_steps_picks_versions_between_stored_and_running_in_order() {
         let steps = upgrade_steps();
@@ -371,6 +596,11 @@ mod tests {
         assert_eq!(
             versions(pending_steps(Some("0.4.0"), "0.7.2", steps)),
             vec!["0.7.2"]
+        );
+        // 存量 0.7.2 → 运行 0.7.3：执行 Antigravity 配置目录收窄与旧提示词迁移
+        assert_eq!(
+            versions(pending_steps(Some("0.7.2"), "0.7.3", steps)),
+            vec!["0.7.3"]
         );
     }
 }

@@ -293,7 +293,8 @@ static AGENTS: &[AgentSpec] = &[
         icon: "Ag",
         bin_paths: &["~/.local/bin/agy", "/Applications/Antigravity.app"],
         search_names: &["agy", "antigravity"],
-        config_paths: &["~/.gemini"],
+        // 官方共享配置目录（App / IDE / CLI 共用）；根 `~/.gemini` 只是 Gemini CLI 时代遗留的兼容位，不做回退。
+        config_paths: &["~/.gemini/config"],
         scan_app_support: false,
         mcp: McpSpec {
             dialect: McpDialect::JsonAntigravity,
@@ -301,11 +302,8 @@ static AGENTS: &[AgentSpec] = &[
             jsonc: false,
         },
         mcp_managed: true,
-        // App/IDE 全局 `~/.gemini/config/skills` 为主；CLI 根 `~/.gemini/antigravity-cli/skills` 兼容扫描。
-        skills_roots: &[
-            "~/.gemini/config/skills",
-            "~/.gemini/antigravity-cli/skills",
-        ],
+        // 只使用共享配置目录下的主根；CLI 根 `~/.gemini/antigravity-cli/skills` 不再扫描与写入。
+        skills_roots: &["~/.gemini/config/skills"],
         skills_supported: true,
         prompt_file: Some("AGENTS.md"),
         shared_root: None,
@@ -673,5 +671,16 @@ mod tests {
             let dirs = windows_bin_candidates_with_env(find(name).expect(name), &env);
             assert!(dirs.is_empty(), "{name}: {dirs:?}");
         }
+    }
+
+    /// Antigravity 只登记共享配置目录与主 Skills 根，不回退根目录、不扫 CLI 根。
+    #[test]
+    fn antigravity_uses_shared_config_dir_and_single_skills_root() {
+        let spec = find("antigravity").expect("antigravity spec");
+        assert_eq!(spec.config_paths.len(), 1);
+        assert_eq!(spec.config_paths[0], "~/.gemini/config");
+        assert_eq!(spec.skills_roots.len(), 1);
+        assert_eq!(spec.skills_roots[0], "~/.gemini/config/skills");
+        assert_eq!(spec.prompt_file, Some("AGENTS.md"));
     }
 }

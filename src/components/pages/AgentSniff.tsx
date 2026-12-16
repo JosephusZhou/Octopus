@@ -210,7 +210,14 @@ export default function AgentSniff({ onNavigate }: AgentSniffProps) {
       void loadOpenTargets(results);
       void loadConfigStats(results);
       const foundCount = results.filter((a) => a.found).length;
-      setSummary(`扫描完成 — 发现 ${foundCount} 个已安装 Agent（共检测 ${results.length} 个）`);
+      let nextSummary = `扫描完成 — 发现 ${foundCount} 个已安装 Agent（共检测 ${results.length} 个）`;
+      // 扫描时兜底迁移 Antigravity 旧全局提示词；成功不打扰，失败把原因拼进摘要。
+      try {
+        await invoke("migrate_antigravity_prompt");
+      } catch (err) {
+        nextSummary += `；Antigravity 旧提示词迁移失败：${err instanceof Error ? err.message : String(err)}`;
+      }
+      setSummary(nextSummary);
     } catch (err) {
       setSummary(`扫描失败: ${err}`);
     } finally {

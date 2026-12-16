@@ -1313,6 +1313,78 @@ fn rename_agent_entries_for_legacy(old: &str, new: &str) -> usize {
     moved
 }
 
+/// 0.7.3 迁移结果：Antigravity CLI 旧根下技能目录的搬迁情况，供升级步骤记录日志。
+#[derive(Debug, Default)]
+pub struct AntigravityCliSkillsMigration {
+    /// 已搬到 `~/.gemini/config/skills` 的技能目录名。
+    pub moved: Vec<String>,
+    /// 因新根同名目录已存在（或搬运失败）而原样保留的目录名。
+    pub skipped: Vec<String>,
+}
+
+/// 0.7.3 之前的 Antigravity CLI 技能根。已从 `agents.rs` 的 `skills_roots` 移除，
+/// 只在本迁移里登记，用于把留在这里的技能搬回官方共享配置目录。
+const ANTIGRAVITY_LEGACY_SKILLS_ROOT: &str = "~/.gemini/antigravity-cli/skills";
+
+/// 0.7.3：Antigravity 的 Skills 根收敛到 `~/.gemini/config/skills` 后，旧 CLI 根
+/// `~/.gemini/antigravity-cli/skills` 不再被扫描。把留在旧根的技能目录搬进新根，
+/// 否则这些技能在界面上彻底隐身、也无法从本应用清理。可重复执行。
+///
+/// 规则（只搬不覆盖）：
+/// - 只处理旧根的直接子目录，且确实含 `SKILL.md`；
+/// - 跳过 `.` 前缀的内部目录与 VCS 元数据；
+/// - 新根同名目录已存在时不动任何数据（自动合并有覆盖风险），记入 `skipped`；
+/// - 旧根不存在、或新根在本机尚未创建时什么都不做。
+pub fn migrate_antigravity_cli_skills() -> Result<AntigravityCliSkillsMigration, String> {
+    let mut report = AntigravityCliSkillsMigration::default();
+    let Some(spec) = crate::agents::find("antigravity") else {
+        return Ok(report);
+    };
+    let Some(new_root) = spec.skills_roots.first().map(|root| expand_tilde(root)) else {
+        return Ok(report);
+    };
+    let old_root = expand_tilde(ANTIGRAVITY_LEGACY_SKILLS_ROOT);
+    if !old_root.is_dir() {
+        return Ok(report);
+    }
+
+    let entries: Vec<PathBuf> = fs::read_dir(&old_root)
+        .map_err(|e| format!("读取 Antigravity CLI 技能目录失败: {e}"))?
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+
+    for path in entries {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') || !is_skill_dir(&path) {
+            continue;
+        }
+        let dest = new_root.join(name);
+        if fs::symlink_metadata(&dest).is_ok() {
+            report.skipped.push(name.to_string());
+            continue;
+        }
+        if let Err(e) = fs::create_dir_all(&new_root) {
+            eprintln!(
+                "[octopus] Antigravity 技能迁移未完成（创建 {} 失败）：{e}",
+                new_root.display()
+            );
+            report.skipped.push(name.to_string());
+            continue;
+        }
+        match fs::rename(&path, &dest) {
+            Ok(()) => report.moved.push(name.to_string()),
+            Err(e) => {
+                eprintln!("[octopus] Antigravity 技能迁移跳过 {name}：{e}");
+                report.skipped.push(name.to_string());
+            }
+        }
+    }
+    Ok(report)
+}
+
 /// 本地导入时单个技能的处理方式。
 #[derive(Debug, PartialEq, Eq)]
 enum LocalImportPlan<'a> {
@@ -6050,6 +6122,58 @@ body
         assert!(report.renamed.is_empty());
         assert!(report.skipped.is_empty());
         assert!(staging.is_dir());
+    }
+
+    /// 0.7.3：Antigravity Skills 根收敛后，旧 CLI 根下的技能搬到官方共享配置目录；
+    /// 新根同名目录保留原样不覆盖，非技能目录不动，重复执行无变化。
+    #[cfg(not(windows))]
+    #[test]
+    fn antigravity_cli_skills_move_to_shared_config_root() {
+        let home = TempHome::new("skill-antigravity-cli");
+        let old_root = home.path.join(".gemini/antigravity-cli/skills");
+        let new_root = home.path.join(".gemini/config/skills");
+        for (root, id, body) in [
+            (&old_root, "only-in-cli", "# cli\n"),
+            (&old_root, "dup", "# old dup\n"),
+            (&new_root, "dup", "# new dup\n"),
+        ] {
+            fs::create_dir_all(root.join(id)).unwrap();
+            fs::write(root.join(id).join("SKILL.md"), body).unwrap();
+        }
+        // 没有 SKILL.md 的目录不是技能，不搬。
+        fs::create_dir_all(old_root.join("not-a-skill")).unwrap();
+
+        let report = migrate_antigravity_cli_skills().unwrap();
+
+        assert_eq!(report.moved, vec!["only-in-cli".to_string()]);
+        assert_eq!(report.skipped, vec!["dup".to_string()]);
+        assert!(new_root.join("only-in-cli/SKILL.md").is_file());
+        assert!(!old_root.join("only-in-cli").exists());
+        // 冲突目录两边都原样保留，新根内容没被覆盖。
+        assert_eq!(
+            fs::read_to_string(new_root.join("dup/SKILL.md")).unwrap(),
+            "# new dup\n"
+        );
+        assert!(old_root.join("dup").is_dir());
+        assert!(old_root.join("not-a-skill").is_dir());
+
+        // 幂等：再跑一次没有新的搬运（dup 仍在旧根，依然记为冲突）。
+        let again = migrate_antigravity_cli_skills().unwrap();
+        assert!(again.moved.is_empty());
+        assert_eq!(again.skipped, vec!["dup".to_string()]);
+    }
+
+    /// 旧 CLI 根不存在时不做任何事，也不建新根目录。
+    #[cfg(not(windows))]
+    #[test]
+    fn antigravity_cli_skills_migration_is_noop_without_legacy_root() {
+        let home = TempHome::new("skill-antigravity-noop");
+
+        let report = migrate_antigravity_cli_skills().unwrap();
+
+        assert!(report.moved.is_empty());
+        assert!(report.skipped.is_empty());
+        assert!(!home.path.join(".gemini/config/skills").exists());
     }
 
     /// D-017：库内目录 id 与 frontmatter name 不一致时，按 id 勾选的覆盖必须生效。

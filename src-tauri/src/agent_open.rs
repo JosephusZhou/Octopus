@@ -127,6 +127,11 @@ fn resolve_settings_file(name: &str) -> Option<PathBuf> {
             .ok()
             .map(|h| h.join(".minimax").join("config.yaml"));
     }
+    if name == "antigravity" {
+        // MCP 在 `~/.gemini/config/mcp_config.json`，主配置单独落在配置根下的 `config.json`。
+        // 与 prompt_file 同源（都走 resolve_config_dir），避免缓存目录与另两个入口指向不同目录。
+        return resolve_config_dir(name).map(|dir| dir.join("config.json"));
+    }
     None
 }
 
@@ -234,25 +239,80 @@ pub fn read_agent_prompt(name: &str) -> Result<String, String> {
 pub fn write_agent_prompt(name: &str, content: &str) -> Result<AgentOpenResult, String> {
     let path = resolve_prompt_path(name)?;
 
-    // Ensure parent directory exists.
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
-    }
-
-    // Atomic write: temp file in same dir + rename.
-    let tmp = path.with_extension(
-        path.extension()
-            .and_then(|e| e.to_str())
-            .map(|e| format!("{e}.tmp"))
-            .unwrap_or_else(|| "tmp".to_string()),
-    );
-    std::fs::write(&tmp, content).map_err(|e| format!("写入临时文件失败: {e}"))?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("替换提示词文件失败: {e}"))?;
+    atomic_write_text(&path, content)?;
 
     Ok(AgentOpenResult {
         ok: true,
         message: format!("已保存全局提示词: {}", path.to_string_lossy()),
     })
+}
+
+/// 临时文件 + rename 原子写入；父目录不存在时先创建。
+fn atomic_write_text(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
+    }
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| String::from("提示词路径缺少文件名"))?;
+    let mut tmp_name = std::ffi::OsString::from(file_name);
+    tmp_name.push(".octopus-tmp");
+    let tmp = path.with_file_name(tmp_name);
+    std::fs::write(&tmp, content).map_err(|e| format!("写入临时文件失败: {e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("替换提示词文件失败: {e}"))?;
+    Ok(())
+}
+
+/// Antigravity 旧位置 `~/.gemini/AGENTS.md` 与共享配置目录 `~/.gemini/config/AGENTS.md`。
+fn antigravity_prompt_paths() -> Result<(PathBuf, PathBuf), String> {
+    let home = home_dir()?;
+    let root = home.join(".gemini");
+    Ok((
+        root.join("AGENTS.md"),
+        root.join("config").join("AGENTS.md"),
+    ))
+}
+
+/// 把 Antigravity 旧位置 `~/.gemini/AGENTS.md` 的内容合并进 `~/.gemini/config/AGENTS.md`，
+/// 成功后删除旧文件。
+///
+/// 顺序固定：读旧/新 → 空白与「已包含」判定 → 原子写新文件 → 删除旧文件。
+/// 先写后删保证任何中断都不丢内容；「已包含」判定保证重复执行不重复追加。
+/// 只处理 antigravity 的 `AGENTS.md`，不读不动 `GEMINI.md` 与其他 Agent 的提示词。
+/// 返回 `Ok(true)` 表示本次处理过旧文件，`Ok(false)` 表示旧文件不存在；
+/// 失败时旧文件保持原样，错误信息回传调用方（启动升级 / 扫描）。
+pub fn migrate_antigravity_legacy_prompt() -> Result<bool, String> {
+    let (old, new) = antigravity_prompt_paths()?;
+    if !old.is_file() {
+        return Ok(false);
+    }
+
+    let old_content =
+        std::fs::read_to_string(&old).map_err(|e| format!("读取旧提示词失败: {e}"))?;
+    let new_content = match std::fs::read_to_string(&new) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("读取提示词失败: {e}")),
+    };
+
+    // 旧内容为空白、或已完整出现在新内容里：不追加，只删旧文件（覆盖「写成功但删失败」的重试窗口）。
+    let merged = if old_content.trim().is_empty() || new_content.contains(old_content.trim()) {
+        None
+    } else if new_content.trim().is_empty() {
+        Some(old_content)
+    } else {
+        Some(format!(
+            "{}\n\n{}",
+            old_content.trim_end_matches('\n'),
+            new_content
+        ))
+    };
+
+    if let Some(content) = merged {
+        atomic_write_text(&new, &content)?;
+    }
+    std::fs::remove_file(&old).map_err(|e| format!("删除旧提示词失败: {e}"))?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -503,6 +563,184 @@ mod tests {
         );
     }
 
+    /// Antigravity 的配置目录、提示词与主配置全部落在共享配置目录 `~/.gemini/config`。
+    /// 用临时 HOME 隔离数据库缓存：`resolve_config_dir` 优先读缓存行。
+    #[cfg(not(windows))]
+    #[test]
+    fn antigravity_opens_shared_config_dir_prompt_and_settings() {
+        let home = TempHome::new();
+        let targets = open_targets("antigravity");
+        assert_eq!(
+            targets.config_dir.map(PathBuf::from),
+            Some(home.path.join(".gemini/config"))
+        );
+        assert_eq!(
+            targets.prompt_file.map(PathBuf::from),
+            Some(home.path.join(".gemini/config/AGENTS.md"))
+        );
+        assert_eq!(
+            targets.settings_file.map(PathBuf::from),
+            Some(home.path.join(".gemini/config/config.json"))
+        );
+        assert_eq!(
+            targets.mcp_file.map(PathBuf::from),
+            Some(home.path.join(".gemini/config/mcp_config.json"))
+        );
+    }
+
+    /// 旧有新无：新文件内容等于旧内容，旧文件删除，原子写临时文件不残留。
+    #[cfg(not(windows))]
+    #[test]
+    fn antigravity_migration_copies_old_prompt_when_new_missing() {
+        let home = TempHome::new();
+        let root = home.path.join(".gemini");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "# 旧提示词\n").unwrap();
+
+        assert!(migrate_antigravity_legacy_prompt().unwrap());
+
+        assert!(!root.join("AGENTS.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("config/AGENTS.md")).unwrap(),
+            "# 旧提示词\n"
+        );
+        assert!(!root.join("config/AGENTS.md.octopus-tmp").exists());
+    }
+
+    /// 新旧都有：旧内容在前、空行分隔、原新内容在后，旧文件删除。
+    #[cfg(not(windows))]
+    #[test]
+    fn antigravity_migration_merges_old_before_new() {
+        let home = TempHome::new();
+        let root = home.path.join(".gemini");
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "旧规则\n").unwrap();
+        std::fs::write(root.join("config/AGENTS.md"), "新规则\n").unwrap();
+
+        assert!(migrate_antigravity_legacy_prompt().unwrap());
+
+        assert!(!root.join("AGENTS.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("config/AGENTS.md")).unwrap(),
+            "旧规则\n\n新规则\n"
+        );
+    }
+
+    /// 旧文件为空白：不向新文件追加任何内容，只删旧文件。
+    #[cfg(not(windows))]
+    #[test]
+    fn antigravity_migration_drops_blank_old_prompt() {
+        let home = TempHome::new();
+        let root = home.path.join(".gemini");
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "  \n\n").unwrap();
+        std::fs::write(root.join("config/AGENTS.md"), "新规则\n").unwrap();
+
+        assert!(migrate_antigravity_legacy_prompt().unwrap());
+
+        assert!(!root.join("AGENTS.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("config/AGENTS.md")).unwrap(),
+            "新规则\n"
+        );
+    }
+
+    /// 旧内容已完整出现在新内容里：不重复追加，只删旧文件（幂等）。
+    #[cfg(not(windows))]
+    #[test]
+    fn antigravity_migration_is_idempotent_when_old_already_in_new() {
+        let home = TempHome::new();
+        let root = home.path.join(".gemini");
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "旧规则\n").unwrap();
+        std::fs::write(root.join("config/AGENTS.md"), "旧规则\n\n新规则\n").unwrap();
+
+        assert!(migrate_antigravity_legacy_prompt().unwrap());
+
+        assert!(!root.join("AGENTS.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("config/AGENTS.md")).unwrap(),
+            "旧规则\n\n新规则\n"
+        );
+    }
+
+    /// 删除旧文件失败：返回错误，旧文件保留原样，新文件已写入（先写后删）。
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_migration_keeps_old_prompt_when_delete_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = TempHome::new();
+        let root = home.path.join(".gemini");
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "旧规则\n").unwrap();
+        std::fs::write(root.join("config/AGENTS.md"), "新规则\n").unwrap();
+        // 旧文件所在目录只读：写入 config/ 子目录仍允许，删除旧文件被拒。
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let err = migrate_antigravity_legacy_prompt().unwrap_err();
+
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(err.contains("删除旧提示词失败"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("AGENTS.md")).unwrap(),
+            "旧规则\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("config/AGENTS.md")).unwrap(),
+            "旧规则\n\n新规则\n"
+        );
+    }
+
+    /// 范围限定：只动 antigravity 的旧 AGENTS.md，`GEMINI.md` 与其他 Agent 提示词不变。
+    #[cfg(not(windows))]
+    #[test]
+    fn antigravity_migration_touches_only_antigravity_agents_md() {
+        let home = TempHome::new();
+        let root = home.path.join(".gemini");
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::create_dir_all(home.path.join(".codex")).unwrap();
+        std::fs::create_dir_all(home.path.join(".claude")).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "旧规则\n").unwrap();
+        std::fs::write(root.join("GEMINI.md"), "# GEMINI\n").unwrap();
+        std::fs::write(root.join("config/AGENTS.md"), "新规则\n").unwrap();
+        std::fs::write(home.path.join(".codex/AGENTS.md"), "codex 规则\n").unwrap();
+        std::fs::write(home.path.join(".claude/CLAUDE.md"), "claude 规则\n").unwrap();
+
+        assert!(migrate_antigravity_legacy_prompt().unwrap());
+
+        assert!(!root.join("AGENTS.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("GEMINI.md")).unwrap(),
+            "# GEMINI\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.path.join(".codex/AGENTS.md")).unwrap(),
+            "codex 规则\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.path.join(".claude/CLAUDE.md")).unwrap(),
+            "claude 规则\n"
+        );
+    }
+
+    /// 没有旧文件：不做任何事，不创建共享配置目录，不碰 `GEMINI.md`。
+    #[cfg(not(windows))]
+    #[test]
+    fn antigravity_migration_is_noop_without_old_prompt() {
+        let home = TempHome::new();
+        let root = home.path.join(".gemini");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("GEMINI.md"), "# GEMINI\n").unwrap();
+
+        assert!(!migrate_antigravity_legacy_prompt().unwrap());
+
+        assert!(!root.join("config").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("GEMINI.md")).unwrap(),
+            "# GEMINI\n"
+        );
+    }
+
     #[test]
     fn unknown_manual_agent_has_no_mcp() {
         let targets = open_targets("my-custom-agent-xyz");
@@ -567,7 +805,7 @@ mod tests {
         assert!(prompt.exists());
         assert_eq!(read_agent_prompt("omo").unwrap(), "# OmO 全局提示词\n");
         // 原子写的临时文件不残留。
-        assert!(!home.path.join(".omo/agent/AGENTS.md.tmp").exists());
+        assert!(!home.path.join(".omo/agent/AGENTS.md.octopus-tmp").exists());
         assert!(!home.path.join(".omo/omo.jsonc").exists());
     }
 
@@ -586,6 +824,6 @@ mod tests {
             read_agent_prompt("minimax-code").unwrap(),
             "# MiniMax Code 全局提示词\n"
         );
-        assert!(!home.path.join(".minimax/AGENTS.md.tmp").exists());
+        assert!(!home.path.join(".minimax/AGENTS.md.octopus-tmp").exists());
     }
 }
