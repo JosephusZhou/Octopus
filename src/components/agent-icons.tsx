@@ -6,7 +6,8 @@
  * （如手动添加）由调用方回退为名称缩写。
  *
  * 单色图标（透明底 + 黑色前景）在深色主题下看不清，额外提供 `<name>-dark.svg`
- * 白色版本；两套同时渲染，由 index.css 按主题只显示其一。彩色图标只有一套。
+ * 白色版本；两套同时渲染，由 index.css 按主题只显示其一。彩色图标（自带渐变或亮色，
+ * 如 minimax-code）只有一套。
  */
 import type { ReactNode } from "react";
 
@@ -23,6 +24,7 @@ const KNOWN_AGENTS = new Set([
   "pi",
   "oh-my-pi",
   "omo",
+  "minimax-code",
 ]);
 
 /** 只有黑色前景的单色图标，需要深色主题的白色变体。 */

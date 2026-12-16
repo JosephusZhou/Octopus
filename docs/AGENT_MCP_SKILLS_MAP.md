@@ -843,7 +843,7 @@ Qoder CN 只写 `.qoder/settings.json`：有效设置按 user `~/.qoder-cn/setti
 
 | 项 | 值 |
 |---|---|
-| `name` / `display_name` / `icon` | `minimax-code` / MiniMax Code / `Mc`（无品牌图标，前端回退缩写） |
+| `name` / `display_name` / `icon` | `minimax-code` / MiniMax Code / `Mc`（后端缩写兜底；前端有品牌图标 `public/agent-icons/minimax-code.svg`） |
 | `bin_paths` | `~/.minimax-code/bin/mcode`、`/usr/local/bin/mcode`、`/opt/homebrew/bin/mcode`、`/Applications/MiniMax Code.app` |
 | `search_names` | `mcode`（npm 全局安装靠 PATH / 托管 bin 目录命中） |
 | Windows 候选 | `push_app_candidates("MiniMax Code", "MiniMax Code.exe")`（`%LOCALAPPDATA%\Programs`、`%PROGRAMFILES%`、`%PROGRAMFILES(X86)%`）；CLI 为 `MCODE_INSTALL_DIR\mcode.cmd`，未设置时 `%USERPROFILE%\.minimax-code\mcode.cmd` |
@@ -912,4 +912,6 @@ MiniMax Code 的条目带 App 写入的扩展字段（`enabled` / `description` 
 - 技能列表只扫 `~/.minimax/skills`：MiniMax Code 还会兼容读取 `~/.claude/skills`、
   `~/.codex/skills`、`~/.agents/skills`，那些目录里的技能生效但不在 MiniMax Code 名下显示。
 - 模型配置只读写 `custom_provider` 与顶层 `defaultModel`（见 §13.5），不管理官方模型与登录态。
-- 前端无官方单色图标资源，`AGENT_PROJECT_INFOS` 只登记条目，图标走缩写回退。
+- 图标：`public/agent-icons/minimax-code.svg`（Magpie `minimax-color.svg` 原样拷贝，粉→橙渐变、
+  透明底），同时加入 `agent-icons.tsx` 的 `KNOWN_AGENTS`；因为自带亮色渐变，深浅主题共用一套，
+  不进 `MONO_AGENTS`。后端 `icon: "Mc"` 保留为未命中图标表时的缩写兜底。

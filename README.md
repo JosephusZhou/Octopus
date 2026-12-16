@@ -156,7 +156,7 @@ public/
   octopus-sidebar-dark.png    侧边栏品牌图标（深色，透明底）
   octopus-about-light.png     关于页 Logo（浅色，透明底）
   octopus-about-dark.png      关于页 Logo（深色，透明底）
-  agent-icons/                11 个 Agent SVG 图标 + 6 个单色图标的白色深色模式变体
+  agent-icons/                12 个 Agent SVG 图标 + 6 个单色图标的白色深色模式变体
 
 src-tauri/src/                Rust 后端
   lib.rs                      Tauri 命令注册与 setup
