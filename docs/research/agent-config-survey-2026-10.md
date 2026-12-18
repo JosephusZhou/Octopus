@@ -7,6 +7,11 @@
   [`agent-custom-model-config-2026-11.md`](./agent-custom-model-config-2026-11.md)
   （结论：WorkBuddy 写 `~/.workbuddy/models.json`；Qoder CN 写 `~/.qoder-cn/settings.json` 顶层
   `providers` + `model.name`（未文档化但桌面版 agent 运行时确实读取）；Trae CN 的自定义模型绑定服务端，无文件级接入路径）。
+- 2026-12 勘误（Skills 路径，仅限 §7 Antigravity）：谷歌现在把 Antigravity App 与 CLI 都推荐到
+  `~/.gemini/config`，本文早期写的 `~/.gemini/skills`（gcli 别名 `.agents/skills`）与
+  `~/.gemini/antigravity-cli/skills` 已不再作为口径依据。另外本文未覆盖 OmO 读取公共目录的情况。
+  跨 Agent 公共目录读取的最终登记以 `docs/AGENT_MCP_SKILLS_MAP.md` §3.3 与
+  `agents.rs` 的 `reads_shared_skills` 为准。
 - 方法：只读仓库基线（`src-tauri/src/agents.rs`、`src-tauri/src/project_config.rs`）+ 联网检索官方文档/官方仓库；未改任何源码、未编译。
 - 确定性标注：
   - **【官方明确】**：官方文档 / 官方仓库 README/docs/源码直接记载。
@@ -214,6 +219,10 @@
 
 > 官方：https://antigravity.google/docs/mcp/ ・ https://antigravity.google/docs/skills/ ・ https://antigravity.google/docs/rules/ ・ https://antigravity.google/docs/cli/gcli-migration/
 > 注意：**Antigravity ≠ Gemini CLI**，约定完全不同。
+>
+> **2026-12 更新**：本节 Skills 部分（尤其是 `~/.gemini/skills`、`~/.gemini/antigravity-cli/skills`
+> 两个根）已过时。谷歌现已把 App 与 CLI 统一推荐到 `~/.gemini/config`，Octopus 也登记为该目录。
+> 当前口径见 `docs/AGENT_MCP_SKILLS_MAP.md` §3.3 / §5.5。
 
 ### 7.1 MCP【官方明确】
 

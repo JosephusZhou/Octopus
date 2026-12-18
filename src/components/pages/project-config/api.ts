@@ -31,6 +31,7 @@ export async function invokeCheckProjectConfig(
   selectedAgents: AgentConfigRequest[],
   mode: InitMode,
   skillIds: string[],
+  skillsGlobal = false,
 ): Promise<CheckResult> {
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke<CheckResult>("check_project_config_exists", {
@@ -38,6 +39,7 @@ export async function invokeCheckProjectConfig(
     selectedAgents,
     mode,
     skillIds,
+    skillsGlobal,
   });
 }
 
@@ -49,6 +51,7 @@ export async function invokeInitProjectConfig(
   mcpServers: McpServerDraft[],
   skillIds: string[],
   skillMode: SkillInstallMode,
+  skillsGlobal = false,
 ): Promise<InitResult> {
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke<InitResult>("init_project_config", {
@@ -58,6 +61,7 @@ export async function invokeInitProjectConfig(
     overwrite,
     mcpServers,
     skillIds,
+    skillsGlobal,
     skillMode,
   });
 }

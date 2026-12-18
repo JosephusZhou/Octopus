@@ -29,6 +29,8 @@ export interface SkillOption {
   repoUrl: string;
   githubOwner: string;
   githubRepo: string;
+  /** 该技能已应用到全局公共目录 ~/.agents/skills */
+  globalApplied?: boolean;
 }
 
 export interface AgentConfigRequest {

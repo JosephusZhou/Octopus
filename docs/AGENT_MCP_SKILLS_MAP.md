@@ -126,20 +126,23 @@
 
 ### 3.3 Skills 根（来自 `agents::skills_roots`）
 
-| Agent | Skills roots | 是否支持 |
-|-------|--------------|----------|
-| `codex` | `~/.codex/skills`（扫描与写入均仅此一处） | ✅ |
-| `claude-code` | `~/.claude/skills` | ✅ |
-| `claude-desktop` | — | ❌（skills 走账户同步，无本地文件目录） |
-| `opencode` | `~/.config/opencode/skills` | ✅ |
-| `antigravity` | `~/.gemini/config/skills`（扫描与写入均仅此一处） | ✅ |
-| `workbuddy` | `~/.workbuddy/skills`（官方文档：用户级路径） | ✅ |
-| `trae-cn` | `~/.trae-cn/skills` | ✅ |
-| `qoder-cn` | `~/.qoder-cn/skills` | ✅ |
-| `pi` | `~/.pi/agent/skills` | ✅ |
-| `oh-my-pi` | `~/.omp/agent/skills` | ✅ |
-| `omo` | `~/.omo/agent/skills` | ✅ |
-| `minimax-code` | `~/.minimax/skills`（`SKILL.md` 必须是普通文件，目录可软链） | ✅ |
+专用根只作写入位；是否额外读取跨 Agent 公共目录 `~/.agents/skills` 由
+`AgentSpec.reads_shared_skills` 单独登记（结论来源与实测时的 Agent 版本见 `agents.rs` 字段注释；版本只作复核参考，不参与逻辑判断）。
+
+| Agent | Skills roots（专用根、写入位） | 是否支持 | 读 `~/.agents/skills` |
+|-------|--------------|----------|----------------------|
+| `codex` | `~/.codex/skills`（写入位仅此一处） | ✅ | ✅ |
+| `claude-code` | `~/.claude/skills` | ✅ | ❌ |
+| `claude-desktop` | — | ❌（skills 走账户同步，无本地文件目录） | ❌ |
+| `opencode` | `~/.config/opencode/skills` | ✅ | ✅ |
+| `antigravity` | `~/.gemini/config/skills`（写入位仅此一处） | ✅ | ✅ |
+| `workbuddy` | `~/.workbuddy/skills`（官方文档：用户级路径） | ✅ | ❌ |
+| `trae-cn` | `~/.trae-cn/skills` | ✅ | ✅ |
+| `qoder-cn` | `~/.qoder-cn/skills` | ✅ | ✅ |
+| `pi` | `~/.pi/agent/skills` | ✅ | ✅ |
+| `oh-my-pi` | `~/.omp/agent/skills` | ✅ | ✅ |
+| `omo` | `~/.omo/agent/skills` | ✅ | ✅ |
+| `minimax-code` | `~/.minimax/skills`（`SKILL.md` 必须是普通文件，目录可软链） | ✅ | ✅ |
 
 ### 3.4 写策略（已实现于 `mcp_config.rs`）
 
@@ -192,7 +195,8 @@
 
 **Skills**
 
-- 主写位：`~/.codex/skills/<skill>/SKILL.md`（全局仅此一处，扫描与写入一致；不用 `~/.agents/skills`）
+- 主写位：`~/.codex/skills/<skill>/SKILL.md`（写入位仅此一处）
+- 全局读取：同时读 `~/.agents/skills`（0.177.4 实测，二进制里 `codex-home-skills` 与 `.agents/skills` 并列为根）。早期文档写的「不用 `~/.agents/skills`」已过时
 - 项目：仓库 `.agents/skills`（原生读取，不建自建 skills 目录）
 - `config.toml` 中可有 `[[skills.config]]`（path / enabled）
 - 全局 `~/.codex/AGENTS.md`（不是 Skill，但是配置根一部分）
@@ -227,6 +231,9 @@
 | 用户 | `~/.claude/skills/<skill-name>/SKILL.md` |
 | 项目 | `.claude/skills/<skill-name>/SKILL.md` |
 | 格式 | 目录 + 必需 `SKILL.md`（YAML frontmatter + Markdown） |
+
+Claude Code **不读** `~/.agents/skills`（2.1.347 实测：该路径只出现在一条迁移提示文案里，不是扫描根）。
+所以向 Claude Code 应用技能必须写入 `~/.claude/skills`，不能依赖公共目录。
 
 **多环境**：`claude_env.rs` 通过 `CLAUDE_CONFIG_DIR` 隔离 config root；同步 MCP 时默认 home 的
 `~/.claude.json` → 各 `$CLAUDE_CONFIG_DIR/.claude.json`，**替换** 顶层 `mcpServers`，保留其它键。
@@ -327,10 +334,14 @@ OpenCode 2.x 只认 2.x 字段，写侧约束：
 
 | 项 | 值 |
 |----|-----|
-| 主写位 | `~/.gemini/config/skills/`（扫描与写入均仅此一处） |
+| 主写位 | `~/.gemini/config/skills/`（写入位仅此一处） |
+| 全局读取 | 也读 `~/.agents/skills`（公共 Skills 目录） |
 | 项目 | 原生读 `.agents/skills`，不建自建 skills 目录 |
 
-不扫描也不写入 `~/.gemini/antigravity-cli/skills`、`~/.gemini/skills`、`~/.agents/skills`。
+不扫描也不写入 `~/.gemini/antigravity-cli/skills` 与 `~/.gemini/skills`。
+**口径更新（2026-12）**：这两条是 Gemini CLI 时代的旧路径，谷歌现在把 App 与 CLI 都推荐到
+`~/.gemini/config`，早期调研里「Antigravity 读 `~/.gemini/skills`（`.agents/skills` 别名）」的说法已作废——
+它读的是公共目录 `~/.agents/skills` 本身，与专用写入位 `~/.gemini/config/skills` 是两个概念。
 旧 CLI 根下已存在的技能不会丢：`0.7.3` 启动升级会把它下面含 `SKILL.md` 的子目录搬进
 `~/.gemini/config/skills`（`skills::migrate_antigravity_cli_skills`，可重复执行、不覆盖同名目录；
 冲突时两边原样保留）。
@@ -655,6 +666,9 @@ if removeFromAgentConfigs:
 ### 8.2 项目级骨架目录与 Skills
 
 - 统一安装到 `<repo>/.agents/skills/<id>`（完整复制或软链接，源为 `~/.octopus/skills` 技能库）。
+- **技能全局**开关：勾选后不论上面选了哪些 Agent，都会给所有「本机已安装 + `skills_own_dir: true`」
+  的 Agent 建链；本机没装的不建，避免仓库里多出用不上的目录。技能实体始终只写 `.agents/skills`。
+- 技能选择列表会对「已在全局目录 `~/.agents/skills` 生效」的技能标注提示，避免用户以为只装了一份。
 - 每个 agent 的 `skills_own_dir` 布尔决定自建 skills 目录：
   - **true**（`claude-code` / `workbuddy`）：Full / Symlink 模式勾选 skills 时把
     `<config_dir>/skills` 相对链接到 `.agents/skills`；

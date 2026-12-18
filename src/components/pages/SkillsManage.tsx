@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useStatusMessage } from "@/lib/useStatusMessage";
 import { formatDisplayPath } from "@/lib/formatPath";
 import { decideBatchDialog } from "@/lib/batchResult";
@@ -19,6 +19,8 @@ import type {
   RepoChangeGroup,
   RepoChangeAdded,
   RepoCandidateInput,
+  SharedConflict,
+  ExternalSharedSkill,
 } from "./skills/types";
 
 import {
@@ -36,6 +38,10 @@ import {
   invokeUpdateSkillsBatch,
   invokeDeleteSkill,
   invokeApplySkill,
+  invokeListSharedSkillsAgents,
+  invokeMergeSkillCopy,
+  invokeListExternalSharedSkills,
+  invokeImportExternalSharedSkill,
   invokeAddLocalPath,
   invokeCheckLocalDuplicate,
   invokeBatchDelete,
@@ -47,6 +53,7 @@ import {
   IconChevron,
   IconSearch,
   IconRefresh,
+  IconReload,
   IconClose,
   IconExternal,
   IconFolder,
@@ -84,6 +91,20 @@ const _persist = {
 
 type BatchOutcomeView = { message: string; details: string[]; failed: boolean };
 
+/**
+ * Agent 选择按钮的提示浮层。
+ * 不用 CSS 伪元素 data-tooltip：弹窗只有 480px 宽，伪元素右对齐的长文案会伸出弹窗外并被
+ * .modal-body 的 overflow 裁掉。改用 JS 浮层并把边界限定在弹窗内。
+ * 包裹层恒定存在（无提示时只多一个 span），避免勾选状态变化时按钮被重建。
+ */
+function AgentPickTip({ tip, children }: { tip?: string; children: ReactNode }) {
+  return (
+    <Tooltip content={tip} placement="bottom" boundary=".modal">
+      {children}
+    </Tooltip>
+  );
+}
+
 /** 批量操作结果面板：失败/跳过时留在弹窗里，逐条列出后端返回的 errors。 */
 function BatchOutcomePanel({ outcome }: { outcome: BatchOutcomeView }) {
   return (
@@ -104,8 +125,16 @@ export default function SkillsManage() {
   const [skills, setSkills] = useState<SkillRecord[]>([]);
   const [libraryPath, setLibraryPath] = useState("");
   const [agents, setAgents] = useState<AgentResult[]>([]);
+  /** 会直接读公共目录 ~/.agents/skills 的 Agent；这些 Agent 的勾选由「全局」派生 */
+  const [sharedSkillsAgents, setSharedSkillsAgents] = useState<Set<string>>(new Set());
+  /** 公共目录里不属于技能库的技能（只读展示） */
+  const [externalSkills, setExternalSkills] = useState<ExternalSharedSkill[]>([]);
+  const [importingExternalId, setImportingExternalId] = useState<string | null>(null);
+  /** 外部技能区默认收起：它是次要内容，展开才占屏幕 */
+  const [externalExpanded, setExternalExpanded] = useState(false);
   const [statusMsg, setStatusMsg] = useStatusMessage();
   const [loading, setLoading] = useState(true);
+  const [isReloading, setIsReloading] = useState(false);
   const [isSniffing, setIsSniffing] = useState(false);
   const [isChecking, setIsChecking] = useState(false);
   const [isAdding, setIsAdding] = useState(false);
@@ -130,6 +159,22 @@ export default function SkillsManage() {
   const [editTag, setEditTag] = useState("");
   const [editAgents, setEditAgents] = useState<Set<string>>(new Set());
   const [editInstallMode, setEditInstallMode] = useState<SkillInstallMode>("link");
+  /** 该技能是否应用到公共目录 ~/.agents/skills */
+  const [editGlobal, setEditGlobal] = useState(false);
+  /** 公共目录同名冲突的待确认载荷；非空时弹确认框，用户确认后才真正写盘。
+   *  `retry` 是带 confirmed=true 重跑的闭包，单条与批量共用这套弹窗。 */
+  const [pendingConflict, setPendingConflict] = useState<{
+    conflicts: SharedConflict[];
+    retry: () => Promise<void>;
+  } | null>(null);
+  const [isConfirmingConflict, setIsConfirmingConflict] = useState(false);
+  /** 手动合并前的二次确认：会删掉 Agent 私有目录里的真实副本 */
+  const [mergeConfirm, setMergeConfirm] = useState<{
+    skillId: string;
+    title: string;
+    agents: string[];
+  } | null>(null);
+  const [isMerging, setIsMerging] = useState(false);
   const [isSavingEdit, setIsSavingEdit] = useState(false);
 
   // 单条「设置标签」弹窗
@@ -216,6 +261,8 @@ export default function SkillsManage() {
   const [batchApplyAgents, setBatchApplyAgents] = useState<Set<string>>(new Set());
   const [batchApplyMode, setBatchApplyMode] = useState<BatchApplyMode>("add");
   const [batchInstallMode, setBatchInstallMode] = useState<SkillInstallMode>("link");
+  /** 批量应用时是否同时应用到公共目录 ~/.agents/skills */
+  const [batchGlobal, setBatchGlobal] = useState(false);
   // 批量设置标签
   const [batchTagOpen, setBatchTagOpen] = useState(false);
   const [batchTag, setBatchTag] = useState("");
@@ -255,9 +302,18 @@ export default function SkillsManage() {
     } catch {
       setAgents([]);
     }
+    // 读公共目录的 Agent 名单来自后端登记位，失败时退化为空集（全员按独立勾选处理）
+    try {
+      const shared = await invokeListSharedSkillsAgents();
+      setSharedSkillsAgents(new Set(shared));
+    } catch {
+      setSharedSkillsAgents(new Set());
+    }
   }, []);
 
+  /** 从磁盘重新读：技能库列表 + 公共目录里的外部技能。返回是否全部读成功。 */
   const reload = useCallback(async (opts?: { quiet?: boolean }) => {
+    let ok = true;
     try {
       const res = await invokeListSkills();
       setSkills(res.skills);
@@ -266,12 +322,34 @@ export default function SkillsManage() {
         setStatusMsg(res.message);
       }
     } catch (e) {
+      ok = false;
       setStatusMsg(`加载技能失败: ${e}`);
       setSkills([]);
+    }
+    // 外部技能失败不影响主列表
+    try {
+      setExternalSkills(await invokeListExternalSharedSkills());
+    } catch {
+      ok = false;
+      setExternalSkills([]);
     } finally {
       setLoading(false);
     }
+    return ok;
   }, []);
+
+  /** 手动重新读盘：外部工具改过 `~/.agents/skills` 后，不用退出页面就能看到最新状态。 */
+  const reloadFromDisk = useCallback(async () => {
+    if (isReloading) return;
+    setIsReloading(true);
+    try {
+      if (await reload({ quiet: true })) {
+        setStatusMsg("已重新读取技能库与公共目录");
+      }
+    } finally {
+      setIsReloading(false);
+    }
+  }, [isReloading, reload]);
 
   useEffect(() => {
     if (hasLoaded.current) return;
@@ -854,40 +932,157 @@ export default function SkillsManage() {
     setEditTag(skill.tag?.trim() ?? "");
     setEditAgents(new Set(skill.appliedAgents));
     setEditInstallMode("link");
+    setEditGlobal(Boolean(skill.globalApplied));
     setIsSavingEdit(false);
   }, []);
 
-  const toggleEditAgent = useCallback((name: string) => {
-    if (SKILL_UNSUPPORTED_AGENTS.has(name)) return;
-    setEditAgents((prev) => {
-      const next = new Set(prev);
-      if (next.has(name)) next.delete(name);
-      else next.add(name);
-      return next;
-    });
+  /** 勾了全局时，读公共目录的 Agent 由全局派生，不能单独取消。 */
+  const followsGlobal = useCallback(
+    (name: string) => editGlobal && sharedSkillsAgents.has(name),
+    [editGlobal, sharedSkillsAgents],
+  );
+
+  const toggleEditGlobal = useCallback(() => {
+    setEditGlobal((prev) => !prev);
   }, []);
+
+  const toggleEditAgent = useCallback(
+    (name: string) => {
+      if (SKILL_UNSUPPORTED_AGENTS.has(name)) return;
+      // 跟随全局的 Agent 不可单独取消：用户要移除它必须先取消「全局」。
+      if (followsGlobal(name)) return;
+      setEditAgents((prev) => {
+        const next = new Set(prev);
+        if (next.has(name)) next.delete(name);
+        else next.add(name);
+        return next;
+      });
+    },
+    [followsGlobal],
+  );
+
+  /** 真正发起应用；遇到公共目录冲突时只挂起等待确认，不写盘。 */
+  const submitApply = useCallback(
+    async (
+      payload: {
+        skillId: string;
+        agents: string[];
+        tag: string;
+        mode: SkillInstallMode;
+        globalApplied: boolean;
+      },
+      confirmed: boolean,
+    ) => {
+      const res = await invokeApplySkill(
+        payload.skillId,
+        payload.agents,
+        payload.tag,
+        payload.mode,
+        payload.globalApplied,
+        confirmed,
+      );
+      setStatusMsg(res.message);
+      if (res.pendingConflict) {
+        setPendingConflict({
+          conflicts: [res.pendingConflict],
+          retry: () => submitApply(payload, true),
+        });
+        return;
+      }
+      setPendingConflict(null);
+      if (res.ok) {
+        setEditTarget(null);
+      }
+      await reload({ quiet: true });
+    },
+    [reload],
+  );
 
   const confirmEdit = useCallback(async () => {
     if (!editTarget || isSavingEdit) return;
     setIsSavingEdit(true);
     try {
-      const res = await invokeApplySkill(
-        editTarget.id,
-        Array.from(editAgents),
-        editTag.trim(),
-        editInstallMode,
+      await submitApply(
+        {
+          skillId: editTarget.id,
+          agents: Array.from(editAgents),
+          tag: editTag.trim(),
+          mode: editInstallMode,
+          globalApplied: editGlobal,
+        },
+        false,
       );
-      setStatusMsg(res.message);
-      if (res.ok) {
-        setEditTarget(null);
-      }
-      await reload({ quiet: true });
     } catch (e) {
       setStatusMsg(`应用失败: ${e}`);
     } finally {
       setIsSavingEdit(false);
     }
-  }, [editTarget, editAgents, editTag, editInstallMode, isSavingEdit, reload]);
+  }, [editTarget, editAgents, editTag, editInstallMode, editGlobal, isSavingEdit, submitApply]);
+
+  const confirmConflictOverwrite = useCallback(async () => {
+    if (!pendingConflict || isConfirmingConflict) return;
+    const current = pendingConflict;
+    setIsConfirmingConflict(true);
+    try {
+      await current.retry();
+    } catch (e) {
+      setStatusMsg(`应用失败: ${e}`);
+    } finally {
+      setIsConfirmingConflict(false);
+      // 只有当前挂起的仍是这一次时才清空：retry 过程中若又冒出新的冲突，
+      // 不能让 finally 把它一起吞掉。
+      setPendingConflict((prev) => (prev === current ? null : prev));
+    }
+  }, [pendingConflict, isConfirmingConflict]);
+
+  /** 把公共目录里的外部技能导入技能库（不动公共目录原条目）。 */
+  const handleImportExternal = useCallback(
+    async (skill: ExternalSharedSkill) => {
+      if (importingExternalId) return;
+      setImportingExternalId(skill.id);
+      try {
+        const res = await invokeImportExternalSharedSkill(skill.id);
+        setStatusMsg(res.message);
+        if (res.ok) await reload({ quiet: true });
+      } catch (e) {
+        setStatusMsg(`导入失败: ${e}`);
+      } finally {
+        setImportingExternalId(null);
+      }
+    },
+    [importingExternalId, reload],
+  );
+
+  /** 手动合并会删掉真实目录副本（会先进备份区），先弹一次确认。 */
+  const requestMergeCopies = useCallback((skill: SkillRecord) => {
+    const targets = skill.duplicateCopies ?? [];
+    if (targets.length === 0) return;
+    setMergeConfirm({ skillId: skill.id, title: skill.title, agents: targets });
+  }, []);
+
+  const confirmMergeCopies = useCallback(async () => {
+    if (!mergeConfirm || isMerging) return;
+    const { skillId, agents } = mergeConfirm;
+    setIsMerging(true);
+    setStatusMsg(`正在合并 ${agents.length} 个重复副本…`);
+    const errors: string[] = [];
+    for (const name of agents) {
+      try {
+        const res = await invokeMergeSkillCopy(skillId, name);
+        if (!res.ok) errors.push(`${agentLabel(name)}：${res.message}`);
+      } catch (e) {
+        errors.push(`${agentLabel(name)}：${e}`);
+      }
+    }
+    setStatusMsg(
+      errors.length === 0
+        ? `已合并 ${agents.length} 个重复副本（旧内容已备份到 ~/.octopus/skills-conflict-backup/）`
+        : `合并完成，${errors.length} 项失败：${errors.join("；")}`,
+    );
+    setIsMerging(false);
+    setMergeConfirm(null);
+    await reload({ quiet: true });
+  }, [mergeConfirm, isMerging, agentLabel, reload]);
 
   const openTagEdit = useCallback((skill: SkillRecord) => {
     setTagTarget(skill);
@@ -1299,54 +1494,63 @@ export default function SkillsManage() {
     });
   }, []);
 
-  const confirmBatchApply = useCallback(async () => {
+  /** 真正发起批量应用；公共目录有同名冲突时整批挂起等确认（不写盘）。 */
+  async function runBatchApply(confirmed: boolean) {
+    const ids = Array.from(validSelectedIds);
+    const res = await invokeBatchApply(
+      ids,
+      Array.from(batchApplyAgents),
+      batchApplyMode,
+      batchInstallMode,
+      batchGlobal,
+      confirmed,
+    );
+    setSkills(res.skills);
+    setStatusMsg(res.message);
+    if (res.pendingConflicts && res.pendingConflicts.length > 0) {
+      setPendingConflict({
+        conflicts: res.pendingConflicts,
+        retry: () => runBatchApply(true),
+      });
+      return;
+    }
+    const decision = decideBatchDialog(res);
+    if (decision.keepDialogOpen) {
+      setBatchOutcome({
+        message: res.message,
+        details: decision.details,
+        failed: res.failed > 0,
+      });
+    } else {
+      setBatchOutcome(null);
+      setBatchApplyOpen(false);
+    }
+    if (decision.exitBatchMode) exitBatchMode();
+  }
+
+  const confirmBatchApply = async () => {
     if (isBatchRunning) return;
     const ids = Array.from(validSelectedIds);
     if (ids.length === 0) {
       setStatusMsg("请先选择要应用的技能");
       return;
     }
-    // 追加模式必须选至少一个 Agent；覆盖模式允许清空（= 全部解除）
-    if (batchApplyMode === "add" && batchApplyAgents.size === 0) {
+    // 追加模式必须选至少一个 Agent；覆盖模式允许清空（= 全部解除）。
+    // 勾了全局时 Agent 可以留空：技能只进公共目录，由读取它的 Agent 共享。
+    if (batchApplyMode === "add" && batchApplyAgents.size === 0 && !batchGlobal) {
       setStatusMsg("请至少选择一个 Agent");
       return;
     }
     setIsBatchRunning(true);
     setStatusMsg(`正在为 ${ids.length} 个技能同步 Agent…`);
     try {
-      const res = await invokeBatchApply(
-        ids,
-        Array.from(batchApplyAgents),
-        batchApplyMode,
-        batchInstallMode,
-      );
-      setSkills(res.skills);
-      setStatusMsg(res.message);
-      const decision = decideBatchDialog(res);
-      if (decision.keepDialogOpen) {
-        setBatchOutcome({
-          message: res.message,
-          details: decision.details,
-          failed: res.failed > 0,
-        });
-      } else {
-        setBatchOutcome(null);
-        setBatchApplyOpen(false);
-      }
-      if (decision.exitBatchMode) exitBatchMode();
+      await runBatchApply(false);
     } catch (e) {
       setStatusMsg(`批量应用失败: ${e}`);
     } finally {
       setIsBatchRunning(false);
     }
-  }, [
-    isBatchRunning,
-    validSelectedIds,
-    batchApplyMode,
-    batchApplyAgents,
-    batchInstallMode,
-    exitBatchMode,
-  ]);
+  };
 
   // 打开批量标签弹窗：初值取选中项共同标签，否则留空
   const openBatchTag = useCallback(() => {
@@ -1415,7 +1619,7 @@ export default function SkillsManage() {
             Skills
           </h1>
           <div className="header-actions">
-            {/* 从右到左：添加、扫描、检查更新、批量管理 */}
+            {/* 从右到左：添加、扫描、检查更新、重新读取、批量管理 */}
             {(updateAvailableCount > 0 || batchUpdatingScope === "available") && (
               <button
                 className={`action-btn ${batchUpdatingScope === "available" ? "sniffing" : ""}`}
@@ -1438,6 +1642,15 @@ export default function SkillsManage() {
               aria-pressed={batchMode}
             >
               <IconCheckSquare />
+            </button>
+            <button
+              className={`action-btn ${isReloading ? "sniffing" : ""}`}
+              data-tooltip={isReloading ? "读取中..." : "重新读取"}
+              aria-label="重新读取技能库"
+              onClick={() => void reloadFromDisk()}
+              disabled={loading || isReloading}
+            >
+              <IconReload />
             </button>
             <button
               className={`action-btn ${isChecking ? "sniffing" : ""}`}
@@ -1519,6 +1732,50 @@ export default function SkillsManage() {
                 </button>
               )}
             </div>
+            {/* ===== 外部技能：公共目录里不属于技能库的（只读，可逐条导入） ===== */}
+            {!batchMode && externalSkills.length > 0 && (
+              <div className="skill-external-section">
+                <div className="skill-external-header">
+                  <span className="skill-external-title">外部技能（{externalSkills.length}）</span>
+                  <span className="skill-external-hint">
+                    来自 ~/.agents/skills，不是本应用安装的；只展示，可导入技能库
+                  </span>
+                  <button
+                    type="button"
+                    className="skill-external-toggle"
+                    aria-expanded={externalExpanded}
+                    aria-label={externalExpanded ? "收起外部技能" : "展开外部技能"}
+                    data-tooltip={externalExpanded ? "收起" : "展开"}
+                    onClick={() => setExternalExpanded((prev) => !prev)}
+                  >
+                    <IconChevron open={externalExpanded} />
+                  </button>
+                </div>
+                {externalExpanded && (
+                  <div className="skill-external-list">
+                    {externalSkills.map((skill) => (
+                      <div key={skill.id} className="skill-external-item">
+                        <div className="skill-external-main">
+                          <span className="skill-external-name">{skill.title}</span>
+                          {skill.description ? (
+                            <span className="skill-external-desc">{skill.description}</span>
+                          ) : null}
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          onClick={() => void handleImportExternal(skill)}
+                          disabled={importingExternalId !== null}
+                        >
+                          {importingExternalId === skill.id ? "导入中…" : "导入技能库"}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
             {agents.length > 0 && (
               <div className="skill-filter-section">
                 <button
@@ -1779,6 +2036,24 @@ export default function SkillsManage() {
                       </div>
 
                       <div className="skill-card-agents">
+                        {skill.globalApplied && (
+                          <Tooltip
+                            content="已应用到 ~/.agents/skills，读取该目录的 Agent 都会生效"
+                            placement="bottom"
+                          >
+                            <span className="skill-tag skill-tag-global">全局</span>
+                          </Tooltip>
+                        )}
+                        {!skill.globalApplied && skill.sharedForeignEntry && (
+                          <Tooltip
+                            content="公共目录 ~/.agents/skills 里已有同名条目，但不是本应用安装的；勾选「全局」时会先要你确认，并把旧内容备份到 ~/.octopus/skills-conflict-backup/"
+                            placement="bottom"
+                          >
+                            <span className="skill-tag skill-tag-shared-taken">
+                              公共目录已有同名
+                            </span>
+                          </Tooltip>
+                        )}
                         {skill.appliedAgents.length > 0 ? (
                           <>
                             <span className="skill-card-agents-label">已应用</span>
@@ -1788,8 +2063,31 @@ export default function SkillsManage() {
                               ))}
                             </div>
                           </>
-                        ) : (
+                        ) : skill.globalApplied ? null : (
                           <span className="skill-card-agents-empty">未应用到任何 Agent</span>
+                        )}
+                        {(skill.duplicateCopies?.length ?? 0) > 0 && (
+                          <Tooltip
+                            content="这些 Agent 的私有目录里还留着该技能的副本，点击移除并改为读取全局目录"
+                            placement="bottom"
+                          >
+                            <button
+                              type="button"
+                              className="skill-tag skill-tag-dup"
+                              onClick={() => requestMergeCopies(skill)}
+                              disabled={isDeleting || isBatchRunning}
+                            >
+                              与全局重复（{skill.duplicateCopies!.length}）
+                            </button>
+                          </Tooltip>
+                        )}
+                        {!skill.globalApplied && skill.appliedAgents.length >= 2 && (
+                          <Tooltip
+                            content="该技能装在多个 Agent 的私有目录里，可考虑改为应用到全局目录"
+                            placement="bottom"
+                          >
+                            <span className="skill-tag skill-tag-notglobal">未进全局</span>
+                          </Tooltip>
                         )}
                       </div>
                     </div>
@@ -2750,8 +3048,10 @@ export default function SkillsManage() {
                 <div className="agent-pick-header">
                   <label className="form-label">
                     应用到 Agent
-                    {editAgents.size > 0 && (
-                      <span className="form-label-optional">已选 {editAgents.size} 个</span>
+                    {editAgents.size + (editGlobal ? 1 : 0) > 0 && (
+                      <span className="form-label-optional">
+                        已选 {editAgents.size + (editGlobal ? 1 : 0)} 个
+                      </span>
                     )}
                   </label>
                 </div>
@@ -2765,31 +3065,60 @@ export default function SkillsManage() {
                   </div>
                 ) : (
                   <div className="agent-pick-grid">
+                    <AgentPickTip
+                      key="__global"
+                      tip="应用到 ~/.agents/skills，所有读取该目录的 Agent 自动生效"
+                    >
+                      <button
+                        type="button"
+                        className={`agent-pick ${editGlobal ? "selected" : ""}`}
+                        onClick={toggleEditGlobal}
+                        disabled={isSavingEdit}
+                      >
+                        <span className={`agent-pick-icon ${editGlobal ? "found" : ""}`}>
+                          {editGlobal ? "G" : "G"}
+                        </span>
+                        <span className="agent-pick-name">全局</span>
+                      </button>
+                    </AgentPickTip>
                     {agents.map((agent) => {
                       const unsupported = SKILL_UNSUPPORTED_AGENTS.has(agent.name);
-                      const selected = editAgents.has(agent.name);
+                      const follows = followsGlobal(agent.name);
+                      const selected = follows || editAgents.has(agent.name);
                       return (
-                        <button
+                        <AgentPickTip
                           key={agent.name}
-                          type="button"
-                          className={`agent-pick ${selected ? "selected" : ""} ${
-                            unsupported ? "disabled" : ""
-                          }`}
-                          onClick={() => toggleEditAgent(agent.name)}
-                          disabled={unsupported || isSavingEdit}
-                          data-tooltip={unsupported ? "该 Agent 暂无标准 Skills 目录" : undefined}
+                          tip={
+                            unsupported
+                              ? "该 Agent 暂无标准 Skills 目录"
+                              : follows
+                                ? "该 Agent 读取全局目录，跟随「全局」自动生效，不能单独取消"
+                                : undefined
+                          }
                         >
-                          <span className={`agent-pick-icon ${selected ? "found" : ""}`}>
-                            {getAgentIcon(agent.name) ?? agent.icon}
-                          </span>
-                          <span className="agent-pick-name">{agent.display_name}</span>
-                        </button>
+                          <button
+                            type="button"
+                            className={`agent-pick ${selected ? "selected" : ""} ${
+                              unsupported || follows ? "disabled" : ""
+                            }`}
+                            onClick={() => toggleEditAgent(agent.name)}
+                            disabled={unsupported || isSavingEdit || follows}
+                          >
+                            <span className={`agent-pick-icon ${selected ? "found" : ""}`}>
+                              {getAgentIcon(agent.name) ?? agent.icon}
+                            </span>
+                            <span className="agent-pick-name">{agent.display_name}</span>
+                          </button>
+                        </AgentPickTip>
                       );
                     })}
                   </div>
                 )}
                 {(() => {
-                  const removed = editTarget.appliedAgents.filter((name) => !editAgents.has(name));
+                  // 跟随全局的 Agent 仍然能看到该技能，不算被移除
+                  const removed = editTarget.appliedAgents.filter(
+                    (name) => !editAgents.has(name) && !followsGlobal(name),
+                  );
                   if (removed.length === 0) return null;
                   const labels = removed.map((n) => agentLabel(n)).join("、");
                   return (
@@ -2818,6 +3147,124 @@ export default function SkillsManage() {
               disabled={isSavingEdit}
             >
               {isSavingEdit ? "保存中…" : "保存并同步"}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* ===== 手动合并确认弹窗 ===== */}
+      <div className={`modal-overlay ${mergeConfirm ? "visible" : ""}`}>
+        <div className="modal skill-edit-modal skill-merge-modal">
+          <div className="modal-header">
+            <h2 className="modal-title">合并重复副本</h2>
+            <button
+              className="modal-close"
+              onClick={() => !isMerging && setMergeConfirm(null)}
+              disabled={isMerging}
+              aria-label="关闭"
+            >
+              <IconClose />
+            </button>
+          </div>
+          <div className="modal-body">
+            {mergeConfirm && (
+              <>
+                <p className="skill-add-hint">
+                  「{mergeConfirm.title}」在这些 Agent 的私有目录里还留着副本：
+                </p>
+                <ul className="skill-conflict-list">
+                  {mergeConfirm.agents.map((name) => (
+                    <li key={name} className="skill-conflict-item">
+                      <span className="skill-conflict-kind">{agentLabel(name)}</span>
+                    </li>
+                  ))}
+                </ul>
+                <p className="skill-add-hint">
+                  继续会删掉这些副本，让它们改为读取全局目录；旧内容会先移到{" "}
+                  <code>~/.octopus/skills-conflict-backup/</code>。
+                </p>
+              </>
+            )}
+          </div>
+          <div className="modal-footer">
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => setMergeConfirm(null)}
+              disabled={isMerging}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => void confirmMergeCopies()}
+              disabled={isMerging}
+            >
+              {isMerging ? "合并中…" : "备份并合并"}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* ===== 公共目录同名冲突确认弹窗 ===== */}
+      <div className={`modal-overlay ${pendingConflict ? "visible" : ""}`}>
+        <div className="modal skill-edit-modal skill-conflict-modal">
+          <div className="modal-header">
+            <h2 className="modal-title">公共目录已有同名技能，提交已暂停</h2>
+            <button
+              className="modal-close"
+              onClick={() => !isConfirmingConflict && setPendingConflict(null)}
+              disabled={isConfirmingConflict}
+              aria-label="关闭"
+            >
+              <IconClose />
+            </button>
+          </div>
+          <div className="modal-body">
+            {pendingConflict && (
+              <>
+                <p className="skill-add-hint">以下条目在公共目录已存在，且不是本应用安装的：</p>
+                <ul className="skill-conflict-list">
+                  {pendingConflict.conflicts.map((conflict) => (
+                    <li key={conflict.id} className="skill-conflict-item">
+                      <code>{conflict.id}</code>
+                      <span className="skill-conflict-kind">
+                        {conflict.kind === "realEntry"
+                          ? `真实目录（${conflict.fileCount} 项）`
+                          : "软链接，指向别处"}
+                      </span>
+                      <span className="skill-conflict-path">{conflict.path}</span>
+                    </li>
+                  ))}
+                </ul>
+                <p className="skill-add-hint">
+                  点「备份并替换」会把旧内容移到 <code>~/.octopus/skills-conflict-backup/</code>{" "}
+                  下的独立目录，再把技能库版本装进公共目录。
+                </p>
+                <p className="skill-add-hint skill-conflict-warning">
+                  点「取消」则这次操作什么都不写：对 Agent 的勾选、安装方式、标签改动也一并作废。
+                  编辑窗口会保留，你可以改完再点「保存并同步」。
+                </p>
+              </>
+            )}
+          </div>
+          <div className="modal-footer">
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => setPendingConflict(null)}
+              disabled={isConfirmingConflict}
+            >
+              取消本次提交
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => void confirmConflictOverwrite()}
+              disabled={isConfirmingConflict}
+            >
+              {isConfirmingConflict ? "处理中…" : "备份并替换"}
             </button>
           </div>
         </div>
@@ -3210,30 +3657,54 @@ export default function SkillsManage() {
                 </div>
               ) : (
                 <div className="agent-pick-grid">
+                  <AgentPickTip
+                    key="__global"
+                    tip="同时也应用到 ~/.agents/skills，所有读取该目录的 Agent 自动生效"
+                  >
+                    <button
+                      type="button"
+                      className={`agent-pick ${batchGlobal ? "selected" : ""}`}
+                      onClick={() => setBatchGlobal((prev) => !prev)}
+                      disabled={isBatchRunning}
+                    >
+                      <span className={`agent-pick-icon ${batchGlobal ? "found" : ""}`}>G</span>
+                      <span className="agent-pick-name">全局</span>
+                    </button>
+                  </AgentPickTip>
                   {agents.map((agent) => {
                     const unsupported = SKILL_UNSUPPORTED_AGENTS.has(agent.name);
-                    const selected = batchApplyAgents.has(agent.name);
+                    const follows = batchGlobal && sharedSkillsAgents.has(agent.name);
+                    const selected = follows || batchApplyAgents.has(agent.name);
                     return (
-                      <button
+                      <AgentPickTip
                         key={agent.name}
-                        type="button"
-                        className={`agent-pick ${selected ? "selected" : ""} ${
-                          unsupported ? "disabled" : ""
-                        }`}
-                        onClick={() => toggleBatchApplyAgent(agent.name)}
-                        disabled={unsupported || isBatchRunning}
-                        data-tooltip={unsupported ? "该 Agent 暂无标准 Skills 目录" : undefined}
+                        tip={
+                          unsupported
+                            ? "该 Agent 暂无标准 Skills 目录"
+                            : follows
+                              ? "该 Agent 读取全局目录，跟随「全局」自动生效"
+                              : undefined
+                        }
                       >
-                        <span className={`agent-pick-icon ${selected ? "found" : ""}`}>
-                          {getAgentIcon(agent.name) ?? agent.icon}
-                        </span>
-                        <span className="agent-pick-name">{agent.display_name}</span>
-                      </button>
+                        <button
+                          type="button"
+                          className={`agent-pick ${selected ? "selected" : ""} ${
+                            unsupported || follows ? "disabled" : ""
+                          }`}
+                          onClick={() => toggleBatchApplyAgent(agent.name)}
+                          disabled={unsupported || isBatchRunning || follows}
+                        >
+                          <span className={`agent-pick-icon ${selected ? "found" : ""}`}>
+                            {getAgentIcon(agent.name) ?? agent.icon}
+                          </span>
+                          <span className="agent-pick-name">{agent.display_name}</span>
+                        </button>
+                      </AgentPickTip>
                     );
                   })}
                 </div>
               )}
-              {batchApplyMode === "replace" && batchApplyAgents.size === 0 && (
+              {batchApplyMode === "replace" && batchApplyAgents.size === 0 && !batchGlobal && (
                 <div className="skill-edit-warning">
                   未勾选任何 Agent：将从所有选中技能解除全部已应用的 Agent。
                 </div>
@@ -3271,7 +3742,7 @@ export default function SkillsManage() {
                   disabled={
                     isBatchRunning ||
                     validSelectedIds.size === 0 ||
-                    (batchApplyMode === "add" && batchApplyAgents.size === 0)
+                    (batchApplyMode === "add" && batchApplyAgents.size === 0 && !batchGlobal)
                   }
                 >
                   {isBatchRunning

@@ -27,6 +27,8 @@ interface AgentSkillInfo {
   title: string;
   description: string;
   path: string;
+  /** `own` = 该 Agent 自己的 skills 根；`shared` = 公共目录 ~/.agents/skills */
+  source: "own" | "shared";
 }
 
 interface AgentDetailData {
@@ -384,6 +386,15 @@ export default function AgentDetail({
                           {skill.title !== skill.id && (
                             <span className="agent-detail-tag">{skill.id}</span>
                           )}
+                          <span
+                            className={
+                              skill.source === "shared"
+                                ? "agent-detail-tag agent-detail-tag-shared"
+                                : "agent-detail-tag"
+                            }
+                          >
+                            {skill.source === "shared" ? "公共目录" : "私有目录"}
+                          </span>
                         </div>
                         {skill.description && (
                           <div className="agent-detail-item-sub">{skill.description}</div>

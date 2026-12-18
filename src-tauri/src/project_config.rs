@@ -257,6 +257,55 @@ fn find_spec(name: &str) -> Option<&'static AgentProjectSpec> {
     AGENT_SPECS.iter().find(|s| s.name == name)
 }
 
+/// 项目级是否为该 Agent 建 `<config_dir>/skills` 链。
+///
+/// 两个条件：它自己维护 skills 目录（`skills_own_dir`），且**本机已安装**。
+/// 本机没装的 Agent 不建链，避免仓库里多出用不上的目录；代价是同事 clone 后
+/// 若装了那个 Agent，需要自己再执行一次项目初始化（design D13）。
+fn should_link_agent_skills(spec: &AgentProjectSpec) -> bool {
+    spec.skills_own_dir && project_agent_installed(spec.name)
+}
+
+/// 安装判定。`sniff::is_agent_installed` 看的是静态安装路径与 PATH，
+/// 不受 HOME 影响——直接用会让测试结果依赖「跑测试的机器装了什么」。
+/// 所以测试里可以覆盖它，让断言只针对逻辑本身。
+fn project_agent_installed(name: &str) -> bool {
+    #[cfg(test)]
+    {
+        if let Some(forced) = INSTALLED_OVERRIDE.with(|c| *c.borrow()) {
+            return forced;
+        }
+    }
+    crate::sniff::is_agent_installed(name)
+}
+
+#[cfg(test)]
+thread_local! {
+    static INSTALLED_OVERRIDE: std::cell::RefCell<Option<bool>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 测试用：在一段作用域内强制「已安装 / 未安装」的判定结果。
+#[cfg(test)]
+struct InstalledOverride(Option<Option<bool>>);
+
+#[cfg(test)]
+impl InstalledOverride {
+    fn set(value: bool) -> Self {
+        let prev = INSTALLED_OVERRIDE.with(|c| c.replace(Some(value)));
+        Self(Some(prev))
+    }
+}
+
+#[cfg(test)]
+impl Drop for InstalledOverride {
+    fn drop(&mut self) {
+        if let Some(prev) = self.0.take() {
+            INSTALLED_OVERRIDE.with(|c| *c.borrow_mut() = prev);
+        }
+    }
+}
+
 fn resolve_target_dir(target_dir: &str) -> Result<PathBuf, String> {
     let trimmed = target_dir.trim();
     if trimmed.is_empty() {
@@ -436,6 +485,7 @@ pub fn check_project_config_exists(
     selected_agents: &[AgentConfigRequest],
     mode: &InitMode,
     skill_ids: &[String],
+    skills_global: bool,
 ) -> Result<CheckResult, String> {
     let base = resolve_target_dir(target_dir)?;
     let mut existing = Vec::new();
@@ -480,7 +530,15 @@ pub fn check_project_config_exists(
 
         // Selected skills + agent owns its skills dir: `<config_dir>/skills` becomes
         // a link to the shared `.agents/skills` (both Full and Symlink modes).
-        if with_skills && spec.skills_own_dir {
+        if with_skills && should_link_agent_skills(spec) {
+            push_existing(base.join(spec.config_dir).join("skills"), true);
+        }
+    }
+
+    // 「技能全局」：不管勾了哪些 Agent，都给所有「本机已安装 + 自建 skills 目录」的
+    // Agent 建链，这样一次选择就能让它们都读到项目的 `.agents/skills`。
+    if with_skills && skills_global {
+        for spec in AGENT_SPECS.iter().filter(|s| should_link_agent_skills(s)) {
             push_existing(base.join(spec.config_dir).join("skills"), true);
         }
     }
@@ -513,6 +571,7 @@ pub fn init_project_config(
     mcp_servers: &[McpDraft],
     skill_ids: &[String],
     skill_mode: SkillInstallMode,
+    skills_global: bool,
 ) -> Result<InitResult, String> {
     let base = resolve_target_dir(target_dir)?;
 
@@ -534,6 +593,7 @@ pub fn init_project_config(
         mcp_servers,
         &skill_sources,
         skill_mode,
+        skills_global,
     );
     result.errors.extend(resolve_errors);
     Ok(result)
@@ -547,6 +607,7 @@ fn run_init(
     mcp_servers: &[McpDraft],
     skill_sources: &[(String, PathBuf)],
     skill_mode: SkillInstallMode,
+    skills_global: bool,
 ) -> InitResult {
     let mut created = Vec::new();
     let mut skipped = Vec::new();
@@ -662,7 +723,7 @@ fn run_init(
 
                 // Agent 自建 skills 目录时，把 `<config_dir>/skills` 链到通用 `.agents/skills`；
                 // 其余 agent 直接读 `.agents/skills`，不建不链。
-                if with_skills && spec.skills_own_dir {
+                if with_skills && should_link_agent_skills(spec) {
                     create_dir_symlink(
                         &shared_link_source(spec.config_dir, "skills"),
                         &config_dir.join("skills"),
@@ -673,6 +734,23 @@ fn run_init(
                     );
                 }
             }
+        }
+    }
+
+    // --- 技能全局：为所有「已安装 + 自建 skills 目录」的 Agent 建链 ---
+    // 与逐个勾选叠加，`create_dir_symlink` 自身会跳过已存在的链接。
+    if mode == &InitMode::Full && with_skills && skills_global {
+        for spec in AGENT_SPECS.iter().filter(|s| should_link_agent_skills(s)) {
+            let config_dir = base.join(spec.config_dir);
+            create_dir(&config_dir, &mut created, &mut skipped, &mut errors);
+            create_dir_symlink(
+                &shared_link_source(spec.config_dir, "skills"),
+                &config_dir.join("skills"),
+                overwrite,
+                &mut created,
+                &mut skipped,
+                &mut errors,
+            );
         }
     }
 
@@ -756,7 +834,9 @@ fn run_init(
                     Some(s) => s,
                     None => continue,
                 };
-                if !spec.skills_own_dir || !seen_config_dirs.insert(spec.config_dir.to_string()) {
+                if !should_link_agent_skills(spec)
+                    || !seen_config_dirs.insert(spec.config_dir.to_string())
+                {
                     continue;
                 }
                 let config_dir = base.join(spec.config_dir);
@@ -864,6 +944,7 @@ mod tests {
             &[],
             &[],
             SkillInstallMode::Link,
+            false,
         )
         .unwrap_err();
         assert!(err.contains("空"), "{err}");
@@ -878,6 +959,7 @@ mod tests {
             &[],
             &[],
             SkillInstallMode::Link,
+            false,
         )
         .unwrap_err();
         assert!(err.contains("不存在") || err.contains("不是目录"), "{err}");
@@ -895,6 +977,7 @@ mod tests {
             &[],
             &[],
             SkillInstallMode::Link,
+            false,
         )
         .unwrap();
         assert!(result.errors.is_empty(), "errors: {:?}", result.errors);
@@ -938,6 +1021,7 @@ mod tests {
             &[],
             &[],
             SkillInstallMode::Link,
+            false,
         )
         .unwrap();
         assert!(result.errors.is_empty(), "{:?}", result.errors);
@@ -959,6 +1043,7 @@ mod tests {
             &mcps,
             &[],
             SkillInstallMode::Link,
+            false,
         )
         .unwrap();
         assert!(result.errors.is_empty(), "{:?}", result.errors);
@@ -986,6 +1071,7 @@ mod tests {
             &[mcp_draft("shared-server")],
             &[],
             SkillInstallMode::Link,
+            false,
         )
         .unwrap();
         assert!(result.errors.is_empty(), "{:?}", result.errors);
@@ -1023,6 +1109,7 @@ mod tests {
             &[sse],
             &[],
             SkillInstallMode::Link,
+            false,
         )
         .unwrap();
         assert!(
@@ -1055,6 +1142,7 @@ mod tests {
             &[sse],
             &[],
             SkillInstallMode::Link,
+            false,
         )
         .unwrap();
         assert!(
@@ -1087,6 +1175,7 @@ mod tests {
             &[sse],
             &[],
             SkillInstallMode::Link,
+            false,
         )
         .unwrap();
         assert!(result.errors.is_empty(), "{:?}", result.errors);
@@ -1121,6 +1210,7 @@ mod tests {
             &[draft],
             &[],
             SkillInstallMode::Link,
+            false,
         )
         .unwrap();
         assert!(result.errors.is_empty(), "{:?}", result.errors);
@@ -1147,6 +1237,7 @@ mod tests {
             &[mcp_draft("trae-server")],
             &[],
             SkillInstallMode::Link,
+            false,
         )
         .unwrap();
         assert!(result.errors.is_empty(), "{:?}", result.errors);
@@ -1183,6 +1274,7 @@ mod tests {
             &[mcp_draft("qoder-server")],
             &[],
             SkillInstallMode::Link,
+            false,
         )
         .unwrap();
         assert!(result.errors.is_empty(), "{:?}", result.errors);
@@ -1213,6 +1305,7 @@ mod tests {
             &[],
             &[],
             SkillInstallMode::Link,
+            false,
         )
         .unwrap();
         assert!(result.skipped.iter().any(|p| p.ends_with("AGENTS.md")));
@@ -1243,6 +1336,7 @@ mod tests {
             &[],
             &sources,
             SkillInstallMode::Link,
+            false,
         );
         assert!(
             base.join(".claude/skills/keep.md").is_file(),
@@ -1277,6 +1371,7 @@ mod tests {
             &[req("claude-code")],
             &InitMode::Full,
             &[],
+            false,
         )
         .unwrap();
         let paths: Vec<_> = result.existing.iter().map(|e| e.path.clone()).collect();
@@ -1299,6 +1394,7 @@ mod tests {
             &[],
             &[],
             SkillInstallMode::Link,
+            false,
         )
         .unwrap();
         assert!(result.errors.is_empty(), "{:?}", result.errors);
@@ -1336,6 +1432,7 @@ mod tests {
             &[],
             &[],
             SkillInstallMode::Link,
+            false,
         )
         .unwrap();
         assert!(result.errors.is_empty(), "{:?}", result.errors);
@@ -1367,6 +1464,7 @@ mod tests {
             &[],
             &sources,
             SkillInstallMode::Copy,
+            false,
         );
         assert!(result.errors.is_empty(), "{:?}", result.errors);
         // shared store content intact
@@ -1405,6 +1503,7 @@ mod tests {
             &mcps,
             &[],
             SkillInstallMode::Link,
+            false,
         )
         .unwrap();
         assert!(result.errors.is_empty(), "{:?}", result.errors);
@@ -1458,6 +1557,7 @@ mod tests {
             &mcps,
             &[],
             SkillInstallMode::Link,
+            false,
         )
         .unwrap();
         assert!(result.errors.is_empty(), "{:?}", result.errors);
@@ -1487,6 +1587,7 @@ mod tests {
             &[],
             &sources,
             SkillInstallMode::Copy,
+            false,
         );
         assert!(result.errors.is_empty(), "{:?}", result.errors);
         assert!(base.join(".agents/skills/demo/SKILL.md").is_file());
@@ -1502,8 +1603,135 @@ mod tests {
     }
 
     #[cfg(unix)]
+    /// 5.3：勾「技能全局」时，一个 Agent 都不勾也会给所有「已安装 + 自建目录」的 Agent 建链。
+    #[test]
+    fn skills_global_links_installed_agents_without_selecting_them() {
+        let _installed = InstalledOverride::set(true);
+        let base = scratch("skills-global-only");
+        let lib_skill = scratch("skills-global-only-src");
+        fs::write(lib_skill.join("SKILL.md"), "---\nname: demo\n---\n").unwrap();
+        let sources = vec![("demo".to_string(), lib_skill.clone())];
+
+        let result = run_init(
+            &base,
+            &[],
+            &InitMode::Full,
+            false,
+            &[],
+            &sources,
+            SkillInstallMode::Link,
+            true,
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert!(fs::symlink_metadata(base.join(".agents/skills/demo")).is_ok());
+        for dir in [".claude", ".workbuddy"] {
+            let link = base.join(dir).join("skills");
+            assert!(
+                fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "{dir} 应因「技能全局」而建链"
+            );
+        }
+        cleanup(&base);
+    }
+
+    /// 5.3 反例：不勾「技能全局」且不勾任何 Agent 时，不建链。
+    #[test]
+    fn skills_global_off_links_nothing_when_no_agent_selected() {
+        let _installed = InstalledOverride::set(true);
+        let base = scratch("skills-global-off");
+        let lib_skill = scratch("skills-global-off-src");
+        fs::write(lib_skill.join("SKILL.md"), "---\nname: demo\n---\n").unwrap();
+        let sources = vec![("demo".to_string(), lib_skill.clone())];
+
+        let result = run_init(
+            &base,
+            &[],
+            &InitMode::Full,
+            false,
+            &[],
+            &sources,
+            SkillInstallMode::Link,
+            false,
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert!(!base.join(".claude/skills").exists());
+        assert!(!base.join(".workbuddy/skills").exists());
+        cleanup(&base);
+    }
+
+    /// 5.1：本机没装的 Agent 不建 skills 链（技能实体仍然进共享位）。
+    #[test]
+    fn skills_links_skip_agents_that_are_not_installed() {
+        let _installed = InstalledOverride::set(false);
+        let base = scratch("skills-install-gate-off");
+        let lib_skill = scratch("skills-install-gate-off-src");
+        fs::write(lib_skill.join("SKILL.md"), "---\nname: demo\n---\n").unwrap();
+        let sources = vec![("demo".to_string(), lib_skill.clone())];
+
+        let result = run_init(
+            &base,
+            &[req("claude-code"), req("workbuddy")],
+            &InitMode::Full,
+            false,
+            &[],
+            &sources,
+            SkillInstallMode::Link,
+            false,
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+
+        // 技能实体照样进共享位
+        assert!(fs::symlink_metadata(base.join(".agents/skills/demo")).is_ok());
+        // 但两个 Agent 本机都没装 -> 不建链
+        assert!(
+            !base.join(".claude/skills").exists(),
+            "未安装的 Agent 不得建链"
+        );
+        assert!(
+            !base.join(".workbuddy/skills").exists(),
+            "未安装的 Agent 不得建链"
+        );
+        cleanup(&base);
+    }
+
+    /// 5.1：本机已装时才建链（不依赖跑测试的机器装了什么）。
+    #[test]
+    fn skills_links_are_created_for_installed_agents() {
+        let _installed = InstalledOverride::set(true);
+        let base = scratch("skills-install-gate-on");
+        let lib_skill = scratch("skills-install-gate-on-src");
+        fs::write(lib_skill.join("SKILL.md"), "---\nname: demo\n---\n").unwrap();
+        let sources = vec![("demo".to_string(), lib_skill.clone())];
+
+        let result = run_init(
+            &base,
+            &[req("claude-code")],
+            &InitMode::Full,
+            false,
+            &[],
+            &sources,
+            SkillInstallMode::Link,
+            false,
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        let link = base.join(".claude/skills");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "已安装的 Agent 应建链"
+        );
+        cleanup(&base);
+    }
+
     #[test]
     fn skills_link_mode_links_shared_store_and_agents() {
+        // 断言依赖「Agent 已安装」这个前提，显式固定住，避免结果随本机装了什么而变
+        let _installed = InstalledOverride::set(true);
         let base = scratch("skills-link");
         let lib_skill = scratch("skills-link-src");
         fs::write(lib_skill.join("SKILL.md"), "---\nname: demo\n---\n").unwrap();
@@ -1516,6 +1744,7 @@ mod tests {
             &[],
             &sources,
             SkillInstallMode::Link,
+            false,
         );
         assert!(result.errors.is_empty(), "{:?}", result.errors);
 
@@ -1550,6 +1779,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn skills_symlink_mode_uses_existing_shared_links() {
+        let _installed = InstalledOverride::set(true);
         let base = scratch("skills-symlink-mode");
         let lib_skill = scratch("skills-symlink-src");
         fs::write(lib_skill.join("SKILL.md"), "---\nname: demo\n---\n").unwrap();
@@ -1562,6 +1792,7 @@ mod tests {
             &[],
             &sources,
             SkillInstallMode::Copy,
+            false,
         );
         assert!(result.errors.is_empty(), "{:?}", result.errors);
         assert!(base.join(".agents/skills/demo/SKILL.md").is_file());
@@ -1592,6 +1823,7 @@ mod tests {
             &[],
             &sources,
             SkillInstallMode::Copy,
+            false,
         );
         assert!(result
             .skipped
@@ -1611,6 +1843,7 @@ mod tests {
             &[],
             &sources,
             SkillInstallMode::Copy,
+            false,
         );
         assert!(
             result2.errors.iter().any(|e| e.contains("非空目录")),
@@ -1641,6 +1874,7 @@ mod tests {
                 &[mcp_draft("shared-server")],
                 &sources,
                 SkillInstallMode::Copy,
+                false,
             );
             assert!(result.errors.is_empty(), "{:?}", result.errors);
 
@@ -1676,6 +1910,7 @@ mod tests {
             &[mcp_draft("shared-server")],
             &[],
             SkillInstallMode::Link,
+            false,
         );
         assert!(result.errors.is_empty(), "{:?}", result.errors);
 
@@ -1705,6 +1940,7 @@ mod tests {
             &[mcp_draft("shared-server")],
             &[],
             SkillInstallMode::Link,
+            false,
         );
         assert!(result.errors.is_empty(), "{:?}", result.errors);
 
@@ -1739,6 +1975,7 @@ mod tests {
                 &[mcp_draft("shared-server")],
                 &[],
                 SkillInstallMode::Link,
+                false,
             );
             assert!(result.errors.is_empty(), "{:?}", result.errors);
 
@@ -1756,6 +1993,7 @@ mod tests {
 
     #[test]
     fn check_lists_skill_entries() {
+        let _installed = InstalledOverride::set(true);
         let base = scratch("check-skills");
         fs::create_dir_all(base.join(".agents/skills/demo")).unwrap();
         let result = check_project_config_exists(
@@ -1763,6 +2001,7 @@ mod tests {
             &[req("claude-code")],
             &InitMode::Full,
             &["demo".to_string()],
+            false,
         )
         .unwrap();
         let paths: Vec<_> = result.existing.iter().map(|e| e.path.clone()).collect();

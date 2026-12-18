@@ -139,6 +139,12 @@ pub struct RestoreBackupResult {
     pub restored_files: u32,
     pub skipped_files: u32,
     pub warnings: Vec<String>,
+    /// 恢复后公共目录与技能库不一致、需要重建的全局技能 id。
+    ///
+    /// 备份不收集 `~/.agents/skills`（可由技能库重建），所以恢复后那边可能留着
+    /// 指向已不存在技能库目录的悬空软链；界面据此给出「清理并重建」入口。
+    #[serde(default)]
+    pub stale_global_skills: Vec<String>,
 }
 
 /// Progress event emitted on channel `backup-progress` during `run_backup_upload`.
@@ -1695,12 +1701,24 @@ pub fn restore_remote_backup(
                 ok: Some(restored > 0),
             },
         );
+        let stale_global_skills = if restored > 0 {
+            crate::skills::shared_skills_needing_resync().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if !stale_global_skills.is_empty() {
+            warnings.push(format!(
+                "公共目录有 {} 个全局技能指向已不存在的技能库，需要重建",
+                stale_global_skills.len()
+            ));
+        }
         Ok(RestoreBackupResult {
             ok: restored > 0,
             message,
             restored_files: restored,
             skipped_files: skipped,
             warnings,
+            stale_global_skills,
         })
     })();
 
@@ -2451,6 +2469,76 @@ mod tests {
         assert!(e.contains("app:octopus:config"));
         assert!(e.contains("app:octopus:db"));
         assert!(e.contains("app:octopus:skills"));
+    }
+
+    /// 6.5：`~/.agents/skills` 不进备份。
+    ///
+    /// 公共目录既不是任何 Agent 的 `skills_roots`，也不是任何 Agent 的配置目录，
+    /// 所以它只是「结构上不会被收集」——这里用「体积不变 + 路径不出现」把这个隐式保证钉住，
+    /// 免得哪天有人把公共目录塞进某个 Agent 的 roots 里。
+    #[cfg(not(windows))]
+    #[test]
+    fn backup_units_never_collect_the_shared_skills_dir() {
+        let env = TempHomeEnv::new("backup-shared-skills");
+        let home = env.base.clone();
+
+        fs::create_dir_all(home.join(".codex/skills/own")).unwrap();
+        fs::write(home.join(".codex/skills/own/SKILL.md"), "own").unwrap();
+        fs::create_dir_all(home.join(".agents/skills/outside")).unwrap();
+        fs::write(
+            home.join(".agents/skills/outside/SKILL.md"),
+            "x".repeat(4096),
+        )
+        .unwrap();
+
+        fn collect_paths(nodes: &[BackupUnitNode], out: &mut Vec<String>) {
+            for n in nodes {
+                out.push(n.path_summary.clone());
+                collect_paths(&n.children, out);
+            }
+        }
+        fn total_bytes(nodes: &[BackupUnitNode]) -> u64 {
+            nodes
+                .iter()
+                .map(|n| n.estimated_bytes + total_bytes(&n.children))
+                .sum()
+        }
+
+        let before = list_backup_units().unwrap();
+        // 往公共目录塞 200KB：备份估算不应有任何变化
+        fs::write(
+            home.join(".agents/skills/outside/SKILL.md"),
+            "x".repeat(200_000),
+        )
+        .unwrap();
+        let after = list_backup_units().unwrap();
+
+        let mut paths = Vec::new();
+        collect_paths(&after, &mut paths);
+        assert!(
+            !paths.iter().any(|p| p.contains(".agents/skills")),
+            "备份单元不得指向公共目录：{paths:?}"
+        );
+        // 只比「Agent 配置」组：app 单元里的 agents.db 会被本轮调用本身创建/增长，与公共目录无关
+        fn agents_group(nodes: &[BackupUnitNode]) -> &BackupUnitNode {
+            nodes
+                .iter()
+                .find(|n| n.id == "agents")
+                .expect("应有 Agent 组")
+        }
+        assert_eq!(
+            total_bytes(std::slice::from_ref(agents_group(&before))),
+            total_bytes(std::slice::from_ref(agents_group(&after))),
+            "公共目录体积不得计入备份估算"
+        );
+
+        // 反向确认这个用例不是空跑：codex 自己的 skills 确实被收集了
+        let codex = after
+            .iter()
+            .flat_map(|n| n.children.iter())
+            .find(|c| c.id.contains("codex"))
+            .expect("应有 codex 单元");
+        assert!(codex.estimated_bytes > 0, "codex 私有 skills 应计入估算");
     }
 
     #[test]

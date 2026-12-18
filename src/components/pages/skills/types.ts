@@ -13,7 +13,14 @@ export interface SkillRecord {
   githubPath: string;
   localPath: string;
   tag: string;
+  /** 直接安装在各自专用 skills 目录里的 Agent；不含仅因读公共目录而可见的 Agent */
   appliedAgents: string[];
+  /** 本应用是否已把该技能应用到公共目录 ~/.agents/skills（只看是否为指向技能库的软链） */
+  globalApplied: boolean;
+  /** 全局已装时，仍在私有目录里留着副本的 Agent（可手动合并） */
+  duplicateCopies?: string[];
+  /** 公共目录里有同名条目但不是本应用安装的（真实目录 / 指向别处的软链） */
+  sharedForeignEntry?: boolean;
   createdAt: number;
   updatedAt: number;
   updateAvailable: boolean;
@@ -117,6 +124,29 @@ export interface SkillApplyResult {
   unlinked: number;
   message: string;
   errors: string[];
+  /** 公共目录已有非本应用安装的同名条目时返回；此时本次调用没有写盘 */
+  pendingConflict: SharedConflict | null;
+}
+
+/** 公共目录里不属于技能库的技能（只读展示，可逐条导入） */
+export interface ExternalSharedSkill {
+  id: string;
+  title: string;
+  description: string;
+  /** 公共目录中的绝对路径（展示时需脱敏） */
+  path: string;
+}
+
+/** 公共目录里一个已存在条目的形态 */
+export type SharedEntryKind = "missing" | "managedLink" | "foreignLink" | "realEntry";
+
+export interface SharedConflict {
+  id: string;
+  title: string;
+  kind: SharedEntryKind;
+  path: string;
+  /** 真实目录里的直接条目数（软链为 0） */
+  fileCount: number;
 }
 
 // 与后端 agent_skills_targets 中 supported=false 对齐：这些 Agent 无标准全局 Skills 目录
@@ -133,6 +163,8 @@ export interface BatchSkillResult {
   errors: string[];
   /** 批量更新时远端仓库已找不到（被移动/删除）的技能，供弹窗勾选删除 */
   missingUpstream?: RepoChangeRemoved[];
+  /** 批量应用到全局时，公共目录里的同名冲突；非空表示本次没有写盘 */
+  pendingConflicts?: SharedConflict[];
 }
 
 export type BatchApplyMode = "add" | "replace";

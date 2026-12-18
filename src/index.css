@@ -1976,6 +1976,17 @@ a[href]:focus-visible {
   display: inline-flex;
   flex-shrink: 0;
 }
+/* 禁用控件在 WebKit/Blink 下不派发鼠标事件；不拦截 hover，外层 anchor 才能收到并弹出浮层 */
+.tooltip-anchor > :disabled {
+  pointer-events: none;
+}
+/* Agent 选择网格里的按钮被 anchor 包了一层：让 anchor 继续当可收缩的 flex 项，
+   跟原来按钮直接当 flex 项时的 max-width: 100% 表现一致 */
+.agent-pick-grid > .tooltip-anchor {
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 100%;
+}
 .tooltip-pop {
   position: fixed;
   z-index: 1000;
@@ -2290,6 +2301,12 @@ a[href]:focus-visible {
   padding: 1px 6px;
   background: var(--seed-surface);
 }
+/* 来自公共目录 ~/.agents/skills 的技能：与 Skills 页的「全局」标记同色，便于跨页对应 */
+.agent-detail-tag-shared {
+  color: var(--seed-accent, #2f6feb);
+  border-color: color-mix(in srgb, var(--seed-accent, #2f6feb) 34%, transparent);
+  background: color-mix(in srgb, var(--seed-accent, #2f6feb) 14%, transparent);
+}
 .agent-detail-item-sub {
   margin-top: 4px;
   font-size: var(--text-xs);
@@ -2561,7 +2578,7 @@ a[href]:focus-visible {
   background: var(--seed-active-bg);
 }
 /* 不支持 Skills 目录的 Agent：禁用态。
-   不用整体 opacity——它会把按钮的 ::after tooltip 一起压淡导致看不清；
+   不用整体 opacity——它会把按钮上的提示浮层一起压淡导致看不清；
    改为只对文字、边框、图标降饱和，浮层保持完整不透明。 */
 .agent-pick.disabled,
 .agent-pick:disabled {
@@ -3423,6 +3440,138 @@ button.skill-tag {
   border-color: rgba(245, 158, 11, 0.28);
 }
 /* 用户自定义标签（技能卡片标题行） */
+/* 外部技能区（公共目录里不属于技能库的） */
+.skill-external-section {
+  /* 位置在搜索框与 Agent 筛选之间，间距跟搜索框保持一致 */
+  margin: 0 0 14px;
+  padding: 14px 16px;
+  border: 1px dashed color-mix(in srgb, var(--seed-fg) 18%, transparent);
+  border-radius: 12px;
+}
+
+.skill-external-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+/* 右上角的收起/展开按钮 */
+.skill-external-toggle {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--seed-radius);
+  background: transparent;
+  color: var(--seed-muted);
+  cursor: pointer;
+  transition:
+    background 0.15s ease,
+    color 0.15s ease;
+}
+
+.skill-external-toggle:hover {
+  background: var(--seed-hover);
+  color: var(--seed-fg);
+}
+
+.skill-external-toggle svg {
+  width: 16px;
+  height: 16px;
+}
+
+.skill-external-title {
+  font-weight: 600;
+}
+
+.skill-external-hint {
+  font-size: 12px;
+  opacity: 0.7;
+}
+
+.skill-external-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+  /* 外部技能可能很多（本机 38 个），限高内滚，别把主技能列表挤出视口 */
+  max-height: 240px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.skill-external-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--seed-fg) 4%, transparent);
+}
+
+.skill-external-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.skill-external-name {
+  font-weight: 500;
+}
+
+.skill-external-desc {
+  font-size: 12px;
+  opacity: 0.72;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 全局目录相关标记：全局生效 / 与全局重复 / 未进全局 */
+.skill-tag-global {
+  background: color-mix(in srgb, var(--seed-accent, #2f6feb) 14%, transparent);
+  color: var(--seed-accent, #2f6feb);
+  border-color: color-mix(in srgb, var(--seed-accent, #2f6feb) 34%, transparent);
+}
+
+.skill-tag-dup {
+  background: color-mix(in srgb, var(--seed-danger) 14%, transparent);
+  color: var(--seed-danger);
+  border-color: color-mix(in srgb, var(--seed-danger) 34%, transparent);
+  cursor: pointer;
+}
+
+.skill-tag-dup:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+/* 公共目录里已有同名条目但不是本应用安装的：不能用 danger 红（不是错误），
+   用中性描述色 + 一点强调，提示「有东西挡在那里」 */
+.skill-tag-shared-taken {
+  background: color-mix(in srgb, var(--seed-fg) 6%, transparent);
+  color: var(--seed-fg);
+  border-color: color-mix(in srgb, var(--seed-fg) 22%, transparent);
+}
+
+.skill-tag-notglobal {
+  background: color-mix(in srgb, var(--seed-fg) 5%, transparent);
+  color: var(--seed-fg);
+  border-color: color-mix(in srgb, var(--seed-fg) 14%, transparent);
+  opacity: 0.8;
+}
+
+.skill-conflict-warning {
+  color: var(--seed-danger);
+}
+
 .skill-tag-custom {
   background: color-mix(in srgb, var(--seed-fg) 7%, transparent);
   color: var(--seed-fg);

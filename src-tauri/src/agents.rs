@@ -69,6 +69,20 @@ pub struct AgentSpec {
     pub skills_roots: &'static [&'static str],
     pub skills_supported: bool,
 
+    /// 该 Agent 是否直接读取跨 Agent 公共 Skills 目录 `~/.agents/skills`。
+    ///
+    /// 结论来源（2026-12 确认，用户实机验证；当时实测版本 codex 0.177.4、pi 1.10.0、
+    /// claude-code 2.1.347，其余 Agent 未单独记版本）：9 个读（codex / pi / oh-my-pi / omo /
+    /// minimax-code / antigravity / opencode / trae-cn / qoder-cn），3 个不读
+    /// （claude-code / workbuddy 只读自己的 skills 目录；claude-desktop 没有 skills 目录）。
+    ///
+    /// 两处已过时的早期口径（勿再据此改回）：
+    /// - OmO 早期调研未覆盖，实际会读公共目录；
+    /// - Antigravity 早期调研写它读 `~/.gemini/skills` 或 `~/.gemini/antigravity-cli/skills`，
+    ///   属 Gemini CLI 时代旧口径。谷歌现在把 App 与 CLI 都推荐到 `~/.gemini/config`，
+    ///   Octopus 登记的正是该路径，因此不存在 App/CLI 口径分裂。
+    pub reads_shared_skills: bool,
+
     /// 全局提示词文件名（相对配置目录），None 表示该 Agent 不支持全局提示词编辑。
     pub prompt_file: Option<&'static str>,
 
@@ -238,6 +252,7 @@ static AGENTS: &[AgentSpec] = &[
         mcp_managed: true,
         skills_roots: &["~/.claude/skills"],
         skills_supported: true,
+        reads_shared_skills: false,
         prompt_file: Some("CLAUDE.md"),
         shared_root: None,
     },
@@ -258,6 +273,7 @@ static AGENTS: &[AgentSpec] = &[
         mcp_managed: false,
         skills_roots: &[],
         skills_supported: false,
+        reads_shared_skills: false,
         prompt_file: None,
         shared_root: None,
     },
@@ -283,6 +299,7 @@ static AGENTS: &[AgentSpec] = &[
         // Codex 全局 skills 收敛为 `~/.codex/skills`：扫描与写入均仅此一处。
         skills_roots: &["~/.codex/skills"],
         skills_supported: true,
+        reads_shared_skills: true,
         prompt_file: Some("AGENTS.md"),
         shared_root: None,
     },
@@ -305,6 +322,7 @@ static AGENTS: &[AgentSpec] = &[
         // 只使用共享配置目录下的主根；CLI 根 `~/.gemini/antigravity-cli/skills` 不再扫描与写入。
         skills_roots: &["~/.gemini/config/skills"],
         skills_supported: true,
+        reads_shared_skills: true,
         prompt_file: Some("AGENTS.md"),
         shared_root: None,
     },
@@ -325,6 +343,7 @@ static AGENTS: &[AgentSpec] = &[
         mcp_managed: true,
         skills_roots: &["~/.workbuddy/skills"],
         skills_supported: true,
+        reads_shared_skills: false,
         prompt_file: Some("AGENTS.md"),
         shared_root: None,
     },
@@ -350,6 +369,7 @@ static AGENTS: &[AgentSpec] = &[
         mcp_managed: true,
         skills_roots: &["~/.trae-cn/skills"],
         skills_supported: true,
+        reads_shared_skills: true,
         prompt_file: None,
         shared_root: None,
     },
@@ -372,6 +392,7 @@ static AGENTS: &[AgentSpec] = &[
         mcp_managed: true,
         skills_roots: &["~/.qoder-cn/skills"],
         skills_supported: true,
+        reads_shared_skills: true,
         prompt_file: Some("AGENTS.md"),
         shared_root: None,
     },
@@ -397,6 +418,7 @@ static AGENTS: &[AgentSpec] = &[
         mcp_managed: true,
         skills_roots: &["~/.config/opencode/skills"],
         skills_supported: true,
+        reads_shared_skills: true,
         prompt_file: Some("AGENTS.md"),
         shared_root: None,
     },
@@ -423,6 +445,7 @@ static AGENTS: &[AgentSpec] = &[
         mcp_managed: true,
         skills_roots: &["~/.pi/agent/skills"],
         skills_supported: true,
+        reads_shared_skills: true,
         // Pi 的用户级提示词位于 agent 子目录（`~/.pi/agent/AGENTS.md`），
         // 由 docs/configuration.md 的 agent 目录表定义；`~/.pi/AGENTS.md` 不会被读取。
         prompt_file: Some("agent/AGENTS.md"),
@@ -451,6 +474,7 @@ static AGENTS: &[AgentSpec] = &[
         mcp_managed: true,
         skills_roots: &["~/.omp/agent/skills"],
         skills_supported: true,
+        reads_shared_skills: true,
         // OMP 的用户级提示词位于 agent 子目录（`~/.omp/agent/AGENTS.md`）。
         prompt_file: Some("agent/AGENTS.md"),
         shared_root: None,
@@ -480,6 +504,7 @@ static AGENTS: &[AgentSpec] = &[
         mcp_managed: true,
         skills_roots: &["~/.omo/agent/skills"],
         skills_supported: true,
+        reads_shared_skills: true,
         // OmO 的用户级提示词位于 agent 子目录（`~/.omo/agent/AGENTS.md`）。
         prompt_file: Some("agent/AGENTS.md"),
         shared_root: None,
@@ -507,6 +532,7 @@ static AGENTS: &[AgentSpec] = &[
         mcp_managed: true,
         skills_roots: &["~/.minimax/skills"],
         skills_supported: true,
+        reads_shared_skills: true,
         prompt_file: Some("AGENTS.md"),
         shared_root: None,
     },
@@ -516,6 +542,65 @@ static AGENTS: &[AgentSpec] = &[
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// 公共 Skills 目录读取登记表（2026-12 用户实机验证）：9 读 / 3 不读。
+    /// 新增 Agent 时必须在这两个表里表态，否则会静默漏登记被默认值吞掉。
+    const READS_SHARED: &[&str] = &[
+        "codex",
+        "pi",
+        "oh-my-pi",
+        "omo",
+        "minimax-code",
+        "antigravity",
+        "opencode",
+        "trae-cn",
+        "qoder-cn",
+    ];
+    const DOES_NOT_READ_SHARED: &[&str] = &["claude-code", "workbuddy", "claude-desktop"];
+
+    #[test]
+    fn reads_shared_skills_registry_matches_verified_table() {
+        for name in READS_SHARED {
+            let spec = find(name).unwrap_or_else(|| panic!("未登记的 Agent：{name}"));
+            assert!(
+                spec.reads_shared_skills,
+                "{name} 应登记为读取 ~/.agents/skills"
+            );
+        }
+        for name in DOES_NOT_READ_SHARED {
+            let spec = find(name).unwrap_or_else(|| panic!("未登记的 Agent：{name}"));
+            assert!(
+                !spec.reads_shared_skills,
+                "{name} 不应读取 ~/.agents/skills"
+            );
+        }
+
+        // 登记表必须覆盖全部已注册 Agent，新增 Agent 时迫使作者表态。
+        assert_eq!(
+            agents().len(),
+            READS_SHARED.len() + DOES_NOT_READ_SHARED.len()
+        );
+        for spec in agents() {
+            assert!(
+                READS_SHARED.contains(&spec.name) || DOES_NOT_READ_SHARED.contains(&spec.name),
+                "新增 Agent {} 未在公共 Skills 目录读取登记表中表态",
+                spec.name
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_skills_agents_never_read_shared_dir() {
+        for spec in agents() {
+            if !spec.skills_supported {
+                assert!(
+                    !spec.reads_shared_skills,
+                    "{} 没有 Skills 目录却登记为读取公共目录",
+                    spec.name
+                );
+            }
+        }
+    }
 
     fn fake_env(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<PathBuf> {
         let owned: Vec<(String, String)> = vars

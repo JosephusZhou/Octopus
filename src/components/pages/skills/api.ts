@@ -14,6 +14,7 @@ import type {
   ExportDuplicateCheckResult,
   SkillRepoChangesResult,
   RepoCandidateInput,
+  ExternalSharedSkill,
 } from "./types";
 
 export async function invokeListSkills(): Promise<SkillsListResult> {
@@ -115,6 +116,8 @@ export async function invokeApplySkill(
   agents: string[],
   tag: string,
   installMode: SkillInstallMode,
+  globalApplied = false,
+  confirmed = false,
 ): Promise<SkillApplyResult> {
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke("apply_skill_to_agents", {
@@ -122,7 +125,45 @@ export async function invokeApplySkill(
     agents,
     tag,
     installMode,
+    globalApplied,
+    confirmed,
   }) as Promise<SkillApplyResult>;
+}
+
+/** 公共目录里不属于技能库的技能（只读展示） */
+export async function invokeListExternalSharedSkills(): Promise<ExternalSharedSkill[]> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke("list_external_shared_skills") as Promise<ExternalSharedSkill[]>;
+}
+
+/** 把公共目录里的外部技能导入技能库（不动公共目录原条目） */
+export async function invokeImportExternalSharedSkill(
+  skillId: string,
+  tag = "",
+): Promise<SkillActionResult> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke("import_external_shared_skill", {
+    skillId,
+    tag,
+  }) as Promise<SkillActionResult>;
+}
+
+/** 手动合并：删掉某 Agent 私有目录里与全局重复的副本 */
+export async function invokeMergeSkillCopy(
+  skillId: string,
+  agent: string,
+): Promise<SkillActionResult> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke("merge_skill_copy_into_shared", {
+    skillId,
+    agent,
+  }) as Promise<SkillActionResult>;
+}
+
+/** 哪些 Agent 会直接读公共目录 `~/.agents/skills`（用于「已跟随全局」的灰勾态） */
+export async function invokeListSharedSkillsAgents(): Promise<string[]> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke("list_shared_skills_agents") as Promise<string[]>;
 }
 
 export async function invokeAddLocalPath(
@@ -155,6 +196,8 @@ export async function invokeBatchApply(
   agents: string[],
   mode: BatchApplyMode,
   installMode: SkillInstallMode,
+  globalApplied = false,
+  confirmed = false,
 ): Promise<BatchSkillResult> {
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke("batch_apply_skills_to_agents", {
@@ -162,6 +205,8 @@ export async function invokeBatchApply(
     agents,
     mode,
     installMode,
+    globalApplied,
+    confirmed,
   }) as Promise<BatchSkillResult>;
 }
 

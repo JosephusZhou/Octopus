@@ -163,12 +163,14 @@ struct AgentConfigStat {
 #[tauri::command]
 async fn get_agent_config_stats(names: Vec<String>) -> Result<Vec<AgentConfigStat>, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        // 一次扫描上下文贯穿全部 Agent，避免每个 Agent 各读一遍技能库
+        let ctx = skills::ScanCtx::new();
         names
             .iter()
             .map(|name| AgentConfigStat {
                 name: name.clone(),
                 mcp_count: mcp_config::count_agent_mcp_entries(name),
-                skill_count: skills::count_agent_skills(name),
+                skill_count: skills::count_agent_skills_in(&ctx, name),
             })
             .collect()
     })
@@ -286,6 +288,19 @@ async fn get_agent_detail(name: String) -> Result<AgentDetail, String> {
     })
     .await
     .map_err(|e| format!("读取 Agent 详情任务失败: {e}"))
+}
+
+/// 哪些已注册 Agent 会直接读取跨 Agent 公共 Skills 目录 `~/.agents/skills`。
+///
+/// 前端用它把「应用到 Agent」弹窗里这些 Agent 渲染成「已跟随全局」的灰勾态，
+/// 而不是把它们当成可单独勾选的目标。数据源是 `agents.rs` 的登记位，不另维护一份。
+#[tauri::command]
+async fn list_shared_skills_agents() -> Vec<String> {
+    crate::agents::agents()
+        .iter()
+        .filter(|spec| spec.skills_supported && spec.reads_shared_skills)
+        .map(|spec| spec.name.to_string())
+        .collect()
 }
 
 #[tauri::command]
@@ -718,14 +733,76 @@ async fn apply_skill_to_agents(
     agents: Vec<String>,
     tag: Option<String>,
     install_mode: Option<String>,
+    global_applied: Option<bool>,
+    confirmed: Option<bool>,
 ) -> Result<skills::SkillApplyResult, String> {
     let tag = tag.unwrap_or_default();
     let install_mode = skills::SkillInstallMode::from_wire(install_mode.as_deref());
+    let global_applied = global_applied.unwrap_or(false);
+    let confirmed = confirmed.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
-        skills::apply_skill_to_agents(skill_id, agents, tag, install_mode)
+        skills::apply_skill_to_agents(
+            skill_id,
+            agents,
+            tag,
+            install_mode,
+            global_applied,
+            confirmed,
+        )
     })
     .await
     .map_err(|e| format!("应用 skill 到 Agent 任务失败: {}", e))?
+}
+
+/// 备份恢复后检查公共目录与技能库的一致性，返回需要重新应用的技能 id。
+#[tauri::command]
+async fn check_shared_skills_consistency() -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(skills::shared_skills_needing_resync)
+        .await
+        .map_err(|e| format!("检查全局技能一致性任务失败: {}", e))?
+}
+
+/// 让公共目录回到与技能库一致的状态（备份恢复后的「清理并重建全局技能」）。
+#[tauri::command]
+async fn resync_shared_skills() -> Result<skills::SharedResyncResult, String> {
+    tauri::async_runtime::spawn_blocking(skills::resync_shared_skills)
+        .await
+        .map_err(|e| format!("重建全局技能任务失败: {}", e))?
+}
+
+/// 公共目录里不属于技能库的技能（只读展示，可逐条导入）。
+#[tauri::command]
+async fn list_external_shared_skills() -> Result<Vec<skills::ExternalSharedSkill>, String> {
+    tauri::async_runtime::spawn_blocking(skills::list_external_shared_skills)
+        .await
+        .map_err(|e| format!("读取外部技能任务失败: {}", e))?
+}
+
+/// 把公共目录里的外部技能导入技能库（不动公共目录原条目）。
+#[tauri::command]
+async fn import_external_shared_skill(
+    skill_id: String,
+    tag: Option<String>,
+) -> Result<skills::SkillActionResult, String> {
+    let tag = tag.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        skills::import_external_shared_skill(skill_id, tag)
+    })
+    .await
+    .map_err(|e| format!("导入外部技能任务失败: {}", e))?
+}
+
+/// 手动合并：删掉某 Agent 私有目录里与全局重复的副本（唯一能删真实目录的入口）。
+#[tauri::command]
+async fn merge_skill_copy_into_shared(
+    skill_id: String,
+    agent: String,
+) -> Result<skills::SkillActionResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        skills::merge_private_copy_into_shared(skill_id, agent)
+    })
+    .await
+    .map_err(|e| format!("合并私有副本任务失败: {}", e))?
 }
 
 #[tauri::command]
@@ -747,6 +824,8 @@ async fn batch_apply_skills_to_agents(
     agents: Vec<String>,
     mode: String,
     install_mode: Option<String>,
+    global_applied: Option<bool>,
+    confirmed: Option<bool>,
 ) -> Result<skills::BatchSkillResult, String> {
     // 未知模式一律退回到「追加」，避免误触发覆盖导致解除现有应用。
     let apply_mode = if mode == "replace" {
@@ -755,8 +834,17 @@ async fn batch_apply_skills_to_agents(
         skills::BatchApplyMode::Add
     };
     let install_mode = skills::SkillInstallMode::from_wire(install_mode.as_deref());
+    let global_applied = global_applied.unwrap_or(false);
+    let confirmed = confirmed.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
-        skills::batch_apply_skills_to_agents(skill_ids, agents, apply_mode, install_mode)
+        skills::batch_apply_skills_to_agents(
+            skill_ids,
+            agents,
+            apply_mode,
+            install_mode,
+            global_applied,
+            confirmed,
+        )
     })
     .await
     .map_err(|e| format!("批量应用 skill 到 Agent 任务失败: {}", e))?
@@ -1982,13 +2070,16 @@ async fn check_project_config_exists(
     selected_agents: Vec<project_config::AgentConfigRequest>,
     mode: project_config::InitMode,
     skill_ids: Vec<String>,
+    skills_global: Option<bool>,
 ) -> Result<project_config::CheckResult, String> {
+    let skills_global = skills_global.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         project_config::check_project_config_exists(
             &target_dir,
             &selected_agents,
             &mode,
             &skill_ids,
+            skills_global,
         )
     })
     .await
@@ -2004,7 +2095,9 @@ async fn init_project_config(
     mcp_servers: Vec<mcp_config::McpDraft>,
     skill_ids: Vec<String>,
     skill_mode: Option<String>,
+    skills_global: Option<bool>,
 ) -> Result<project_config::InitResult, String> {
+    let skills_global = skills_global.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         project_config::init_project_config(
             &target_dir,
@@ -2014,6 +2107,7 @@ async fn init_project_config(
             &mcp_servers,
             &skill_ids,
             skills::SkillInstallMode::from_wire(skill_mode.as_deref()),
+            skills_global,
         )
     })
     .await
@@ -2160,6 +2254,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             sniff_agents,
             get_cached_agents,
+            list_shared_skills_agents,
             get_agent_config_stats,
             get_agent_detail,
             add_agent_manual,
@@ -2219,6 +2314,11 @@ pub fn run() {
             delete_skill,
             apply_skill_to_agents,
             batch_delete_skills,
+            merge_skill_copy_into_shared,
+            list_external_shared_skills,
+            check_shared_skills_consistency,
+            resync_shared_skills,
+            import_external_shared_skill,
             batch_apply_skills_to_agents,
             batch_set_skill_tag,
             list_claude_environments,

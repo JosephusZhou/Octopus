@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
 /**
@@ -18,15 +18,21 @@ export function Tooltip({
   content,
   children,
   placement = "right",
+  boundary,
 }: {
-  content: ReactNode;
+  /** 为空时只渲染 anchor 包裹层、不弹浮层；anchor 结构恒定，content 变化不会导致子元素重建 */
+  content?: ReactNode;
   children: ReactNode;
   placement?: "right" | "bottom";
+  /** 可选容器选择器（如 ".modal"）：传入后浮层收拢在该容器内，而不是只避让视口 */
+  boundary?: string;
 }) {
   const anchorRef = useRef<HTMLSpanElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
-  const [visible, setVisible] = useState(false);
+  const [hovered, setHovered] = useState(false);
   const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
+  const hasContent = content !== undefined && content !== null && content !== "";
+  const visible = hovered && hasContent;
 
   const place = useCallback(() => {
     const anchor = anchorRef.current;
@@ -35,12 +41,17 @@ export function Tooltip({
     const rect = anchor.getBoundingClientRect();
     const margin = 8;
     const gap = 8;
+    // 避让边界：默认视口；给了 boundary 则是最近的祖先容器（如弹窗），浮层不得越出它。
+    const boundEl = boundary ? anchor.closest(boundary) : null;
+    const bound = boundEl ? boundEl.getBoundingClientRect() : null;
+    const minLeft = (bound ? bound.left : 0) + margin;
+    const maxRight = (bound ? bound.right : window.innerWidth) - margin;
+    const minTop = (bound ? bound.top : 0) + margin;
+    const maxBottom = (bound ? bound.bottom : window.innerHeight) - margin;
     // 浮层最大宽度（纯 JS，规避 WKWebView 的 100vw 解析问题）：
-    // right 贴边模式用满视口可用宽度；bottom 模式限制为较窄上限，长 URL/文本在此换行。
-    const maxWidth =
-      placement === "bottom"
-        ? Math.min(320, Math.max(160, window.innerWidth - margin * 2))
-        : Math.max(160, window.innerWidth - margin * 2);
+    // right 贴边模式用满可用宽度；bottom 模式限制为较窄上限，长 URL/文本在此换行。
+    const availWidth = Math.max(120, maxRight - minLeft);
+    const maxWidth = placement === "bottom" ? Math.min(320, availWidth) : availWidth;
     if (pop.style.maxWidth !== `${maxWidth}px`) {
       pop.style.maxWidth = `${maxWidth}px`;
     }
@@ -50,35 +61,36 @@ export function Tooltip({
     let top: number;
     let left: number;
     if (placement === "bottom") {
-      // 下方居中：水平相对触发元素居中并收拢进视口，避免左右溢出；
-      // 下方空间不足时翻到上方。长文本由 .tooltip-pop 的 normal 换行承接。
+      // 下方居中：水平相对触发元素居中并收拢进边界，避免左右溢出；
+      // 下方空间不足时翻到上方；上下都放不下时贴边界顶。长文本由 .tooltip-pop 的 normal 换行承接。
       top = rect.bottom + gap;
-      if (top + ph > window.innerHeight - margin) {
+      if (top + ph > maxBottom) {
         top = rect.top - gap - ph;
-        if (top < margin) top = margin;
+        if (top < minTop) top = minTop;
       }
       left = rect.left + rect.width / 2 - pw / 2;
-      left = Math.max(margin, Math.min(left, window.innerWidth - margin - pw));
+      left = Math.max(minLeft, Math.min(left, maxRight - pw));
     } else {
       // 优先放在触发元素右侧；右侧空间不足时放左侧；两侧都不足时贴边
       left = rect.right + gap;
-      if (left + pw > window.innerWidth - margin) {
+      if (left + pw > maxRight) {
         left = rect.left - gap - pw;
-        if (left < margin) {
-          left = Math.max(margin, window.innerWidth - pw - margin);
+        if (left < minLeft) {
+          left = Math.max(minLeft, maxRight - pw);
         }
       }
-      // 垂直居中于触发元素，超出视口上下边缘时收拢
+      // 垂直居中于触发元素，超出边界上下边缘时收拢
       top = rect.top + rect.height / 2 - ph / 2;
-      if (top < margin) top = margin;
-      if (top + ph > window.innerHeight - margin) {
-        top = Math.max(margin, window.innerHeight - ph - margin);
+      if (top < minTop) top = minTop;
+      if (top + ph > maxBottom) {
+        top = Math.max(minTop, maxBottom - ph);
       }
     }
     setPos({ top, left });
-  }, [placement]);
+  }, [placement, boundary]);
 
-  useEffect(() => {
+  // 用 layout 阶段算位置：浮层已挂到 DOM，直接量尺寸，避免先画在 (0,0) 再跳走。
+  useLayoutEffect(() => {
     if (!visible) return;
     place();
     // 浮层内容变化后重算一次（内容可能在渲染后才确定尺寸）
@@ -97,8 +109,8 @@ export function Tooltip({
       <span
         ref={anchorRef}
         className="tooltip-anchor"
-        onMouseEnter={() => setVisible(true)}
-        onMouseLeave={() => setVisible(false)}
+        onMouseEnter={() => setHovered(true)}
+        onMouseLeave={() => setHovered(false)}
       >
         {children}
       </span>

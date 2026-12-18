@@ -365,6 +365,7 @@ mod tests {
             mcp_managed: true,
             skills_roots: &[],
             skills_supported: true,
+            reads_shared_skills: false,
             prompt_file: Some("AGENTS.md"),
             shared_root: None,
         }

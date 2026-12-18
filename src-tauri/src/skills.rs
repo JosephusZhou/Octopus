@@ -2,7 +2,7 @@
 //! Spec: docs/AGENT_MCP_SKILLS_MAP.md (dir.SKILL.md dialect).
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -58,9 +58,22 @@ pub struct SkillRecord {
     /// User-assigned tag/category (empty = untagged)
     #[serde(default)]
     pub tag: String,
-    /// Agent sniff `name`s that currently have this skill installed
+    /// Agent sniff `name`s that have this skill installed in their **own** skills dir.
+    /// 因为读取公共目录而可见、但没直接安装的 Agent 不在此列（见 `global_applied`）。
     #[serde(default)]
     pub applied_agents: Vec<String>,
+    /// 本应用是否已把该技能应用到公共目录 `~/.agents/skills`（判定只看形态：
+    /// 指向技能库的软链接才算，同名真实目录不算）。
+    #[serde(default)]
+    pub global_applied: bool,
+    /// 公共目录里存在同名条目，但**不是**本应用安装的（真实目录，或指向别处的软链）。
+    /// 这类条目不会被「取消全局」删掉，界面需要在卡片上提醒用户「有东西同名挡在那里」。
+    #[serde(default)]
+    pub shared_foreign_entry: bool,
+    /// 全局已装该技能时，仍有「读公共目录的 Agent 私有目录里留着副本」的 Agent 名单。
+    /// 这些副本不是本应用能自动删的（真实目录/外来软链），供前端展示「可手动合并」。
+    #[serde(default)]
+    pub duplicate_copies: Vec<String>,
     pub created_at: i64,
     pub updated_at: i64,
     /// For github skills: whether a remote update is available
@@ -221,6 +234,10 @@ pub struct SkillApplyResult {
     pub message: String,
     /// Per-agent non-fatal failures (unsupported agent, IO error, …).
     pub errors: Vec<String>,
+    /// 公共目录里已有非本应用安装的同名条目、等待用户确认时为 `Some`。
+    /// 此时本次调用不写任何盘，前端拿它去弹确认框，确认后带 `confirmed: true` 重试。
+    #[serde(default)]
+    pub pending_conflict: Option<SharedConflict>,
 }
 
 /// 批量操作（删除 / 软链接到目录 / 应用到 Agent）的统一聚合返回。
@@ -245,6 +262,10 @@ pub struct BatchSkillResult {
     /// 批量更新时远端仓库已找不到（被移动 / 删除）的技能，供前端弹窗勾选删除。
     #[serde(default)]
     pub missing_upstream: Vec<RepoChangeRemoved>,
+    /// 批量应用到全局时，公共目录里已存在且非本应用安装的同名条目。
+    /// 非空表示本次调用没有写盘，前端确认后带 `confirmed: true` 重试。
+    #[serde(default)]
+    pub pending_conflicts: Vec<SharedConflict>,
 }
 
 /* ===== Repo drift: added upstream / removed upstream preview ===== */
@@ -571,6 +592,14 @@ fn is_skill_dir_for_agent(agent: &str, path: &Path) -> bool {
     if agent != "minimax-code" {
         return is_skill_dir(path);
     }
+    is_skill_dir_strictest(path)
+}
+
+/// 最严格的技能目录校验：`SKILL.md` 必须是普通文件（不能是软链接）。
+///
+/// 公共目录（`~/.agents/skills`）没有单一 Agent 身份，装之前按这条最严格规则自检，
+/// 否则会装出一个「部分 Agent 扫得到、部分扫不到」的技能。
+fn is_skill_dir_strictest(path: &Path) -> bool {
     if !path.is_dir() {
         return false;
     }
@@ -677,69 +706,269 @@ fn agent_skills_targets() -> Vec<AgentSkillsTarget> {
         .collect()
 }
 
-/// Map skill_id → set of agent names that have it installed.
-fn scan_applied_agents() -> HashMap<String, BTreeSet<String>> {
-    let mut map: HashMap<String, BTreeSet<String>> = HashMap::new();
-    // Shared root（shared_root 标识相同的 agent）— 任一路径有 skill 则标记同根所有 agent
-    for target in agent_skills_targets() {
-        if !target.supported {
+/// 跨 Agent 公共 Skills 目录 `~/.agents/skills`。
+///
+/// 它不是任何单个 Agent 的专用根：多个 Agent 原生读取它，因此写入与删除前都必须先确认
+/// 目标条目的形态（见 `skills.rs` 的冲突处理），不能按「同名即我装的」处理。
+pub(crate) fn shared_skills_root() -> PathBuf {
+    expand_tilde("~/.agents/skills")
+}
+
+/// 全局安装目标的身份标识。
+///
+/// 它**不是**一个 Agent：`agents::find` 永远查不到它，也不会出现在 `appliedAgents`
+/// （那是直接安装的 Agent 名单）。用双下划线前缀与既有内部记号（`__octopus`）保持一致，
+/// 避免与未来新增的 Agent 名撞名。
+pub(crate) const GLOBAL_SKILLS_TARGET: &str = "__global";
+
+/// 一个可见技能条目的落盘位置来源。
+///
+/// 会序列化进 `AgentSkillInfo`（`own` / `shared`），供 Agent 详情页标注技能来源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SkillLocation {
+    /// Agent 自己的 skills 根（写入位）。
+    Own,
+    /// 跨 Agent 公共目录。
+    Shared,
+}
+
+/// `agent_visible_skills` 返回的单个条目。
+#[derive(Debug, Clone)]
+pub(crate) struct VisibleSkill {
+    pub path: PathBuf,
+    pub location: SkillLocation,
+}
+
+/// 读一个物理根下对 `agent` 有效的技能条目（目录名 → 绝对路径）。
+///
+/// 有效性判定依赖 agent（MiniMax Code 要求 `SKILL.md` 是普通文件），所以缓存只在
+/// agent 固定的一次 `agent_visible_skills` 调用内复用，避免同一根被重复 read_dir。
+fn read_visible_skill_entries(root: &Path, agent: &str) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !is_skill_dir_for_agent(agent, &path) {
             continue;
         }
-        for root in &target.roots {
-            if !root.is_dir() {
-                continue;
+        let id = entry.file_name().to_string_lossy().to_string();
+        if id.starts_with('.') || id.starts_with("__octopus") {
+            continue;
+        }
+        out.push((id, path));
+    }
+    out
+}
+
+/// 一次可见性扫描的共享上下文。
+///
+/// 存在的意义是别让「每个 Agent 各读一遍技能库、各扫一遍公共目录」：库目录索引和公共目录
+/// 条目在这里只算一次，同一次操作里的 12 个 Agent 复用同一份结果。
+/// 之前每次 `scan_applied_agents` 会读约 5000 个文件，这个结构把它压到约 500 个。
+pub(crate) struct ScanCtx {
+    /// 技能库的目录名身份键（只 read_dir，不读文件）
+    lib_dirs: BTreeSet<String>,
+    /// 技能库 frontmatter 名集合：只有目录名对不上时才懒加载，正常路径几乎不触发
+    lib_names: std::sync::OnceLock<BTreeSet<String>>,
+    /// 公共目录里通过通用 `is_skill_dir` 的条目（已按名字过滤隐藏项）
+    shared_raw: Vec<(String, PathBuf)>,
+}
+
+impl ScanCtx {
+    pub(crate) fn new() -> Self {
+        let lib_dirs = skills_library_dir()
+            .ok()
+            .map(|lib| library_dir_ids(&lib))
+            .unwrap_or_default();
+        Self {
+            lib_dirs,
+            lib_names: std::sync::OnceLock::new(),
+            shared_raw: read_raw_shared_entries(&shared_skills_root()),
+        }
+    }
+
+    /// 该 Agent 可见的技能：专用根 +（若登记读取）公共目录，私有根优先。
+    pub(crate) fn visible(&self, agent: &str) -> BTreeMap<String, VisibleSkill> {
+        let Some(spec) = crate::agents::find(agent) else {
+            return BTreeMap::new();
+        };
+        if !spec.skills_supported {
+            return BTreeMap::new();
+        }
+        let mut out = BTreeMap::new();
+        for root in spec.skills_roots.iter().map(|&r| expand_tilde(r)) {
+            for (id, path) in read_visible_skill_entries(&root, agent) {
+                out.entry(id).or_insert(VisibleSkill {
+                    path,
+                    location: SkillLocation::Own,
+                });
             }
-            let entries = match fs::read_dir(root) {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !is_skill_dir_for_agent(target.agent, &path) {
+        }
+        if spec.reads_shared_skills {
+            for (id, path) in &self.shared_raw {
+                // 公共目录的目录判定已在 `new()` 里做过一次，这里只补 Agent 特有的严格规则
+                if agent == "minimax-code" && !is_skill_dir_strictest(path) {
                     continue;
                 }
-                let id = entry.file_name().to_string_lossy().to_string();
-                if id.starts_with('.') || id.starts_with("__octopus") {
-                    continue;
-                }
-                map.entry(id).or_default().insert(target.agent.to_string());
+                out.entry(id.clone()).or_insert(VisibleSkill {
+                    path: path.clone(),
+                    location: SkillLocation::Shared,
+                });
             }
+        }
+        out
+    }
+
+    /// 同上，但剔除「公共目录里对不上技能库」的外部技能（它们只展示不纳管）。
+    pub(crate) fn library(&self, agent: &str) -> BTreeMap<String, VisibleSkill> {
+        let all = self.visible(agent);
+        if !all.values().any(|v| v.location == SkillLocation::Shared) {
+            return all;
+        }
+        all.into_iter()
+            .filter(|(id, visible)| {
+                if visible.location != SkillLocation::Shared {
+                    return true;
+                }
+                self.is_library_skill(id, &visible.path)
+            })
+            .collect()
+    }
+
+    /// 该 id 是否属于技能库：目录名命中即算，否则懒加载 frontmatter 名再比一次。
+    fn is_library_skill(&self, id: &str, path: &Path) -> bool {
+        if self.lib_dirs.contains(&identity_key_of(id)) {
+            return true;
+        }
+        let names = self.lib_names.get_or_init(|| {
+            skills_library_dir()
+                .map(|lib| existing_library_identities(&lib))
+                .unwrap_or_default()
+        });
+        let doc = read_skill_doc(path);
+        let name = doc.name.trim();
+        !name.is_empty() && names.contains(&identity_key_of(name))
+    }
+}
+
+/// 技能库里所有技能的目录名身份键（只 read_dir，不打开 SKILL.md）。
+fn library_dir_ids(lib: &Path) -> BTreeSet<String> {
+    let mut set = BTreeSet::new();
+    let Ok(entries) = fs::read_dir(lib) else {
+        return set;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let id = entry.file_name().to_string_lossy().to_string();
+        if id.starts_with('.') || !is_skill_dir(&path) {
+            continue;
+        }
+        set.insert(identity_key_of(&id));
+    }
+    set
+}
+
+/// 读公共目录里通过通用 `is_skill_dir` 的条目（不按 Agent 过滤）。
+fn read_raw_shared_entries(root: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let id = entry.file_name().to_string_lossy().to_string();
+        if id.starts_with('.') || id.starts_with("__octopus") || !is_skill_dir(&path) {
+            continue;
+        }
+        out.push((id, path));
+    }
+    out
+}
+
+/// 该 Agent 可见的全部技能（不做库归属过滤）。
+///
+/// 生产路径一律走 `ScanCtx`（一次操作内复用库索引与公共目录扫描）；这里只是给单次
+/// 调用的测试用的便捷包装，因此不参与生产编译。
+#[cfg(test)]
+pub(crate) fn agent_visible_skills(agent: &str) -> BTreeMap<String, VisibleSkill> {
+    ScanCtx::new().visible(agent)
+}
+
+/// 该 Agent 可见的技能，已剔除公共目录里的外部技能。
+pub(crate) fn agent_library_skills(agent: &str) -> BTreeMap<String, VisibleSkill> {
+    ScanCtx::new().library(agent)
+}
+
+/// 该 Agent 在**自己的** skills 根里的技能（不含公共目录）。
+///
+/// 用于「直接安装」口径：这类调用不关心公共目录，跳过它可以省掉整轮目录扫描。
+fn agent_own_skills(agent: &str) -> BTreeMap<String, VisibleSkill> {
+    let Some(spec) = crate::agents::find(agent) else {
+        return BTreeMap::new();
+    };
+    if !spec.skills_supported {
+        return BTreeMap::new();
+    }
+    let mut out = BTreeMap::new();
+    for root in spec.skills_roots.iter().map(|&r| expand_tilde(r)) {
+        for (id, path) in read_visible_skill_entries(&root, agent) {
+            out.entry(id).or_insert(VisibleSkill {
+                path,
+                location: SkillLocation::Own,
+            });
+        }
+    }
+    out
+}
+
+/// Map skill_id → set of agent names that can see it (专用根 + 公共目录，合并去重后).
+fn scan_applied_agents() -> HashMap<String, BTreeSet<String>> {
+    // 库索引 + 公共目录条目只算一次，12 个 Agent 共用
+    let ctx = ScanCtx::new();
+    let mut map: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for spec in crate::agents::agents() {
+        if !spec.skills_supported {
+            continue;
+        }
+        for id in ctx.library(spec.name).into_keys() {
+            map.entry(id).or_default().insert(spec.name.to_string());
         }
     }
     map
 }
 
-/// Count skills installed in one agent's skills roots (unique dir names across all roots;
-/// 0 for unknown/unsupported agents). Mirrors `scan_applied_agents`'s entry filtering.
-pub(crate) fn count_agent_skills(agent: &str) -> usize {
-    let Some(spec) = crate::agents::find(agent) else {
-        return 0;
-    };
-    if !spec.skills_supported {
-        return 0;
-    }
-    let mut names: BTreeSet<String> = BTreeSet::new();
-    for root in spec.skills_roots.iter().map(|&r| expand_tilde(r)) {
-        if !root.is_dir() {
+/// Map skill_id → set of agent names that have it installed in their **own** skills root.
+///
+/// 与 `scan_applied_agents` 的区别：不含「因为读公共目录而可见」的 Agent。
+/// 面向用户的 `appliedAgents` 用这个口径，公共目录那一份由 `global_applied` 单独表达。
+fn scan_directly_applied_agents() -> HashMap<String, BTreeSet<String>> {
+    let mut map: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for spec in crate::agents::agents() {
+        if !spec.skills_supported {
             continue;
         }
-        let entries = match fs::read_dir(&root) {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !is_skill_dir_for_agent(agent, &path) {
-                continue;
-            }
-            let id = entry.file_name().to_string_lossy().to_string();
-            if id.starts_with('.') || id.starts_with("__octopus") {
-                continue;
-            }
-            names.insert(id);
+        // 只看各自专用根：不需要公共目录，省掉整轮共享目录扫描
+        for id in agent_own_skills(spec.name).into_keys() {
+            map.entry(id).or_default().insert(spec.name.to_string());
         }
     }
-    names.len()
+    map
+}
+
+/// Count skills visible to one agent (unique dir names across its roots + shared dir;
+/// 0 for unknown/unsupported agents).
+#[cfg(test)]
+pub(crate) fn count_agent_skills(agent: &str) -> usize {
+    agent_library_skills(agent).len()
+}
+
+/// 同 `count_agent_skills`，但复用调用方的扫描上下文——批量查询多个 Agent 时用它，
+/// 避免每个 Agent 各读一遍技能库。
+pub(crate) fn count_agent_skills_in(ctx: &ScanCtx, agent: &str) -> usize {
+    ctx.library(agent).len()
 }
 
 /// One skill installed in an agent's skills roots (for the agent detail view).
@@ -754,51 +983,31 @@ pub struct AgentSkillInfo {
     pub description: String,
     /// Absolute path of the skill directory.
     pub path: String,
+    /// 该技能来自哪里：`own` = 该 Agent 自己的 skills 根，`shared` = 公共目录
+    /// `~/.agents/skills`（读公共目录的 Agent 才有）。前端详情页据此标注来源。
+    pub source: SkillLocation,
 }
 
-/// List skills installed in one agent's skills roots (unique dir names across all roots;
-/// empty for unknown/unsupported agents). Mirrors `count_agent_skills`'s entry filtering.
+/// List skills visible to one agent (unique dir names across its roots + shared dir;
+/// empty for unknown/unsupported agents). Same source of truth as `count_agent_skills`.
 pub(crate) fn list_agent_skills(agent: &str) -> Vec<AgentSkillInfo> {
-    let Some(spec) = crate::agents::find(agent) else {
-        return vec![];
-    };
-    if !spec.skills_supported {
-        return vec![];
-    }
-    let mut by_id: std::collections::BTreeMap<String, AgentSkillInfo> = Default::default();
-    for root in spec.skills_roots.iter().map(|&r| expand_tilde(r)) {
-        if !root.is_dir() {
-            continue;
-        }
-        let entries = match fs::read_dir(&root) {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !is_skill_dir_for_agent(agent, &path) {
-                continue;
+    agent_library_skills(agent)
+        .into_iter()
+        .map(|(id, visible)| {
+            let doc = read_skill_doc(&visible.path);
+            AgentSkillInfo {
+                title: if doc.name.is_empty() {
+                    id.clone()
+                } else {
+                    doc.name
+                },
+                description: doc.description,
+                id,
+                path: visible.path.to_string_lossy().to_string(),
+                source: visible.location,
             }
-            let id = entry.file_name().to_string_lossy().to_string();
-            if id.starts_with('.') || id.starts_with("__octopus") {
-                continue;
-            }
-            by_id.entry(id.clone()).or_insert_with(|| {
-                let doc = read_skill_doc(&path);
-                AgentSkillInfo {
-                    title: if doc.name.is_empty() {
-                        id.clone()
-                    } else {
-                        doc.name
-                    },
-                    description: doc.description,
-                    id,
-                    path: path.to_string_lossy().to_string(),
-                }
-            });
-        }
-    }
-    by_id.into_values().collect()
+        })
+        .collect()
 }
 
 /* ===== List library ===== */
@@ -840,6 +1049,9 @@ fn build_record(
     } else {
         id.to_string()
     };
+    // 只算一次形态：`globalApplied` 与「同名外部条目」看的是同一个判定
+    let shared_kind = shared_entry_kind(id, skill_dir);
+    let global = shared_kind == SharedEntryKind::ManagedLink;
     SkillRecord {
         id: id.to_string(),
         title,
@@ -852,6 +1064,16 @@ fn build_record(
         local_path: skill_dir.to_string_lossy().to_string(),
         tag: meta.tag.clone(),
         applied_agents: applied.to_vec(),
+        global_applied: global,
+        shared_foreign_entry: matches!(
+            shared_kind,
+            SharedEntryKind::RealEntry | SharedEntryKind::ForeignLink
+        ),
+        duplicate_copies: if global {
+            duplicate_private_copies(id, skill_dir)
+        } else {
+            Vec::new()
+        },
         created_at: if meta.created_at > 0 {
             meta.created_at
         } else {
@@ -873,7 +1095,7 @@ pub fn list_skills() -> Result<SkillsListResult, String> {
 
     let lib = skills_library_dir()?;
     let mut meta_map = db::load_skill_meta_map().unwrap_or_default();
-    let applied_map = scan_applied_agents();
+    let applied_map = scan_directly_applied_agents();
     let mut skills = Vec::new();
 
     let entries = fs::read_dir(&lib).map_err(|e| format!("读取 skills 目录失败: {}", e))?;
@@ -1150,7 +1372,7 @@ fn import_skill_dir(
     }
     db::upsert_skill_meta(&id, &entry)?;
 
-    let applied_map = scan_applied_agents();
+    let applied_map = scan_directly_applied_agents();
     let mut applied: Vec<String> = applied_map
         .get(&id)
         .map(|s| s.iter().cloned().collect())
@@ -1756,7 +1978,11 @@ fn managed_entry_names(id: &str, skill_dir: &Path) -> Vec<String> {
 /// 返回清理成功的「物理根」数量，供上层提示。
 ///
 /// `managed_names` 通常由 `managed_entry_names` 生成，已含库 id 与 frontmatter 名。
-fn remove_skill_agent_copies(managed_names: &[String], errors: &mut Vec<String>) -> usize {
+fn remove_skill_agent_copies(
+    managed_names: &[String],
+    errors: &mut Vec<String>,
+    skipped_real: &mut usize,
+) -> usize {
     let targets = agent_skills_targets();
     let mut handled_roots: BTreeSet<PathBuf> = BTreeSet::new();
     let mut removed_roots = 0usize;
@@ -1774,6 +2000,17 @@ fn remove_skill_agent_copies(managed_names: &[String], errors: &mut Vec<String>)
             }
             let mut removed_here = false;
             for name in managed_names {
+                let path = root.join(name);
+                // 只清软链（含悬空软链）。真实目录没有可靠标记能证明是本应用复制安装的，
+                // 可能是用户手写或其它工具装的——删了就是丢数据，交给上层提示手动处理。
+                match fs::symlink_metadata(&path) {
+                    Ok(meta) if !meta.file_type().is_symlink() => {
+                        *skipped_real += 1;
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(_) => continue,
+                }
                 match remove_agent_skill_entry(root, name) {
                     Ok(true) => removed_here = true,
                     Ok(false) => {}
@@ -1800,6 +2037,7 @@ fn delete_skill_core(
     id: &str,
     delete_agent_copies: bool,
     errors: &mut Vec<String>,
+    skipped_real: &mut usize,
 ) -> Result<bool, String> {
     let lib = skills_library_dir()?;
     let dir = lib.join(id);
@@ -1824,7 +2062,7 @@ fn delete_skill_core(
     let _ = db::delete_skill_meta(id);
 
     if let Some(names) = managed {
-        remove_skill_agent_copies(&names, errors);
+        remove_skill_agent_copies(&names, errors, skipped_real);
     }
     Ok(true)
 }
@@ -1858,7 +2096,8 @@ pub fn delete_skill(
     }
 
     let mut errors: Vec<String> = Vec::new();
-    let removed = delete_skill_core(&id, delete_agent_copies, &mut errors)?;
+    let mut skipped_real = 0usize;
+    let removed = delete_skill_core(&id, delete_agent_copies, &mut errors, &mut skipped_real)?;
     if !removed {
         return Ok(SkillActionResult {
             ok: false,
@@ -1868,10 +2107,21 @@ pub fn delete_skill(
         });
     }
 
-    let message = if errors.is_empty() {
-        "已删除技能".into()
+    let keep_note = if skipped_real > 0 {
+        format!(
+            "；{} 个真实目录副本不是本应用安装的，已保留（需手动清理）",
+            skipped_real
+        )
     } else {
-        format!("已删除技能，但 {} 项副本清理未成功", errors.len())
+        String::new()
+    };
+    let message = if errors.is_empty() {
+        format!("已删除技能{keep_note}")
+    } else {
+        format!(
+            "已删除技能，但 {} 项副本清理未成功{keep_note}",
+            errors.len()
+        )
     };
     Ok(SkillActionResult {
         ok: true,
@@ -1914,12 +2164,25 @@ fn is_plain_entry_name(name: &str) -> bool {
 }
 
 /// Remove a filesystem entry without following a symlink.
+///
+/// Windows 实测（Windows 10.0.26300）：目录型 reparse point（junction）在 Rust 里
+/// `file_type().is_dir()` 为 `false`（它被归为 symlink），因此会走到 `remove_file`；
+/// 但 `DeleteFileW` 对 junction 返回 `ACCESS_DENIED`，删除会静默失败（目录仍在）。
+/// 必须回退到 `RemoveDirectoryW`（`fs::remove_dir`）。
+///
+/// 回退用 `remove_dir` 而不是 `remove_dir_all`：后者会跟随链接删掉目标目录里的真实内容；
+/// 同次实测确认 `Directory.Delete` 只移除链接本身、目标文件完好。
 fn remove_path_entry(path: &Path) -> Result<(), String> {
     let meta = fs::symlink_metadata(path).map_err(|e| format!("读取目标项失败: {}", e))?;
     if meta.file_type().is_dir() {
-        fs::remove_dir_all(path).map_err(|e| format!("删除技能目录失败: {}", e))
-    } else {
-        fs::remove_file(path).map_err(|e| format!("删除技能项失败: {}", e))
+        return fs::remove_dir_all(path).map_err(|e| format!("删除技能目录失败: {}", e));
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(file_err) => match fs::remove_dir(path) {
+            Ok(()) => Ok(()),
+            Err(_) => Err(format!("删除技能项失败: {}", file_err)),
+        },
     }
 }
 
@@ -1988,6 +2251,587 @@ fn ensure_skill_install(
     Ok(())
 }
 
+/// 公共目录里一个已存在条目的形态。决定要不要向用户确认覆盖。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SharedEntryKind {
+    /// 不存在，可以直接安装。
+    Missing,
+    /// 指向技能库对应目录的软链：就是本应用装的，直接覆盖。
+    ManagedLink,
+    /// 软链，但指向别处。
+    ForeignLink,
+    /// 真实目录或文件（可能来自其它工具或用户手写）。
+    RealEntry,
+}
+
+/// 安装到公共目录前需要用户知晓的一个冲突条目。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedConflict {
+    pub id: String,
+    pub title: String,
+    pub kind: SharedEntryKind,
+    pub path: String,
+    /// 真实目录里的直接条目数（软链为 0），只用于让用户判断「这是什么」。
+    pub file_count: u32,
+}
+
+/// 两个路径是否指向同一个位置：先比字面，再比规范化结果（兜住用户迁移技能库的情况）。
+fn same_path_target(link_target: &Path, expected: &Path) -> bool {
+    if link_target == expected {
+        return true;
+    }
+    match (fs::canonicalize(link_target), fs::canonicalize(expected)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// 判定公共目录里 `<id>` 这个条目的形态。
+fn shared_entry_kind(id: &str, lib_skill_dir: &Path) -> SharedEntryKind {
+    let path = shared_skills_root().join(id);
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return SharedEntryKind::Missing;
+    };
+    if !meta.file_type().is_symlink() {
+        return SharedEntryKind::RealEntry;
+    }
+    match fs::read_link(&path) {
+        Ok(target) if same_path_target(&target, lib_skill_dir) => SharedEntryKind::ManagedLink,
+        // 悬空软链也归为 ForeignLink：它不是在指向当前技能库。
+        _ => SharedEntryKind::ForeignLink,
+    }
+}
+
+/// 该技能是否已由本应用应用到公共目录。
+///
+/// 只看形态不看名字：同名真实目录（可能来自其它工具或用户手写）一律不算已应用。
+/// 否则用户把外部技能导入技能库后，点「取消全局」就会删掉别人的技能（见 design D16）。
+fn is_skill_applied_to_shared(id: &str, lib_skill_dir: &Path) -> bool {
+    shared_entry_kind(id, lib_skill_dir) == SharedEntryKind::ManagedLink
+}
+
+/// 全局已装该技能时，列出「读公共目录但私有目录里还留着副本」的 Agent。
+///
+/// 自动清理只碰指向技能库的软链，剩下的（真实目录、外来软链）需要用户手动合并，
+/// 这里把它们找出来供界面标记。
+fn duplicate_private_copies(id: &str, lib_skill_dir: &Path) -> Vec<String> {
+    if !is_skill_applied_to_shared(id, lib_skill_dir) {
+        return Vec::new();
+    }
+    let names = managed_entry_names(id, lib_skill_dir);
+    let mut out: Vec<String> = Vec::new();
+    for spec in crate::agents::agents() {
+        if !spec.skills_supported || !spec.reads_shared_skills {
+            continue;
+        }
+        'roots: for root in spec.skills_roots.iter().map(|&r| expand_tilde(r)) {
+            for name in &names {
+                if fs::symlink_metadata(root.join(name)).is_ok() {
+                    out.push(spec.name.to_string());
+                    break 'roots;
+                }
+            }
+        }
+    }
+    out.sort_by_key(|a| crate::agents::display_order(a));
+    out
+}
+
+/// 收集安装前需要用户确认的冲突（只在 `RealEntry` / `ForeignLink` 时产生）。
+fn shared_conflict_for(id: &str, lib_skill_dir: &Path, title: &str) -> Option<SharedConflict> {
+    let kind = shared_entry_kind(id, lib_skill_dir);
+    if matches!(
+        kind,
+        SharedEntryKind::Missing | SharedEntryKind::ManagedLink
+    ) {
+        return None;
+    }
+    let path = shared_skills_root().join(id);
+    let file_count = if kind == SharedEntryKind::RealEntry {
+        fs::read_dir(&path)
+            .map(|entries| entries.flatten().count() as u32)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    Some(SharedConflict {
+        id: id.to_string(),
+        title: title.to_string(),
+        kind,
+        path: path.to_string_lossy().to_string(),
+        file_count,
+    })
+}
+
+/// 冲突备份根：`~/.octopus/skills-conflict-backup`。
+///
+/// 刻意放在技能库旁边而不是公共目录里：公共目录是多个工具共用的命名空间，
+/// 在里面堆备份会污染别人的扇描面。
+fn conflict_backup_root() -> Result<PathBuf, String> {
+    Ok(app_dir()?.join("skills-conflict-backup"))
+}
+
+/// 把公共目录里 `<id>` 这个条目移到冲突备份目录，返回备份路径。
+///
+/// 用 `fs::rename`（同盘原子）而不是先复制再删除：任一步失败时目标位置保持原样，
+/// 不会出现「旧的已删、新的没装上」的半截状态。目标是目录或任何文件类型都能处理。
+fn backup_shared_entry(id: &str) -> Result<Option<PathBuf>, String> {
+    if !is_plain_entry_name(id) {
+        return Err("非法的技能标识".into());
+    }
+    let source = shared_skills_root().join(id);
+    if fs::symlink_metadata(&source).is_err() {
+        return Ok(None);
+    }
+    backup_entry_to_conflict_dir(&source, id).map(Some)
+}
+
+/// 把任意一个技能目录移到冲突备份区，返回备份路径。
+///
+/// 公共目录覆盖和「手动合并私有副本」共用这一条路径：两者都会删掉用户可能想留的东西，
+/// 没有备份就等于不可恢复。
+fn backup_entry_to_conflict_dir(source: &Path, label: &str) -> Result<PathBuf, String> {
+    let root = conflict_backup_root()?;
+    fs::create_dir_all(&root).map_err(|e| format!("创建冲突备份目录失败: {e}"))?;
+
+    let ts = now_secs();
+    let mut dest = root.join(format!("{label}-{ts}"));
+    let mut n = 1u32;
+    while fs::symlink_metadata(&dest).is_ok() {
+        dest = root.join(format!("{label}-{ts}-{n}"));
+        n += 1;
+        if n > 999 {
+            return Err("冲突备份目录名重复过多".into());
+        }
+    }
+    // `~/.octopus` 可能被做成指向外置盘的软链，跨卷 rename 会返回 EXDEV；
+    // 这时退化成「复制到备份 → 删除源」，保证流程在任何布局下都能走完。
+    if let Err(rename_err) = fs::rename(source, &dest) {
+        crate::platform::copy_dir_recursive(source, &dest)
+            .and_then(|_| remove_path_entry(source))
+            .map_err(|e| format!("备份已有条目失败: {rename_err} / {e}"))?;
+    }
+    Ok(dest)
+}
+
+/// `apply_skill_to_shared` 的结果。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedApplyOutcome {
+    /// 是否真的改了盘。
+    pub changed: bool,
+    /// 目标位置已有非本应用安装的同名条目、需要用户确认时非空（此时未写盘）。
+    pub pending_conflict: Option<SharedConflict>,
+    /// 覆盖前旧内容的备份路径（仅确认覆盖时Some）。
+    pub backup_path: Option<String>,
+}
+
+/// 手动合并：删掉某个「读公共目录」的 Agent 私有目录里该技能的副本，
+/// 让它改为通过公共目录获取。
+///
+/// 这是唯一能删真实目录副本的入口，且必须由用户显式触发（design D5）。
+/// 前置条件不满足时返回可读原因而不是静默成功。
+pub fn merge_private_copy_into_shared(
+    skill_id: String,
+    agent: String,
+) -> Result<SkillActionResult, String> {
+    let id = skill_id.trim().to_string();
+    let agent_name = agent.trim().to_string();
+    let fail = |msg: &str| {
+        Ok(SkillActionResult {
+            ok: false,
+            skill: None,
+            message: msg.to_string(),
+            errors: Vec::new(),
+        })
+    };
+
+    if !is_plain_entry_name(&id) {
+        return fail("非法的技能标识");
+    }
+    let lib = skills_library_dir()?;
+    let lib_skill_dir = lib.join(&id);
+    if !lib_skill_dir.starts_with(&lib) || !is_skill_dir(&lib_skill_dir) {
+        return fail("技能不存在或缺少 SKILL.md");
+    }
+    let Some(spec) = crate::agents::find(&agent_name) else {
+        return fail("未知 Agent");
+    };
+    if !spec.skills_supported {
+        return fail("该 Agent 不支持 Skills 目录");
+    }
+    if !spec.reads_shared_skills {
+        return fail("该 Agent 不读取公共目录，无法合并");
+    }
+    if !is_skill_applied_to_shared(&id, &lib_skill_dir) {
+        return fail("公共目录里还没有本应用安装的该技能，请先应用到全局");
+    }
+
+    let names = managed_entry_names(&id, &lib_skill_dir);
+    let mut removed = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+    for root in spec.skills_roots.iter().map(|&r| expand_tilde(r)) {
+        for name in &names {
+            let path = root.join(name);
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            // 真实目录副本先备份再删：这是唯一能删用户手写内容的入口，
+            // 删错了至少还能从 `~/.octopus/skills-conflict-backup/` 捡回来。
+            if !meta.file_type().is_symlink() {
+                match backup_entry_to_conflict_dir(&path, &format!("{id}-{agent_name}")) {
+                    Ok(_) => removed += 1,
+                    Err(e) => errors.push(e),
+                }
+                continue;
+            }
+            match remove_agent_skill_entry(&root, name) {
+                Ok(true) => removed += 1,
+                Ok(false) => {}
+                Err(e) => errors.push(e),
+            }
+        }
+    }
+
+    if removed == 0 && errors.is_empty() {
+        return fail("该 Agent 目录里没有可合并的副本");
+    }
+    let message = if errors.is_empty() {
+        format!(
+            "已合并：移除 {} 的私有副本 {} 项，改为读取全局目录",
+            spec.display_name, removed
+        )
+    } else {
+        format!("合并部分完成：移除 {} 项，{} 项失败", removed, errors.len())
+    };
+    Ok(SkillActionResult {
+        ok: errors.is_empty(),
+        skill: None,
+        message,
+        errors,
+    })
+}
+
+/// 公共目录里一个不属于技能库的技能（本应用没纳管，多半来自其它工具或用户手写）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalSharedSkill {
+    /// 目录名。
+    pub id: String,
+    /// frontmatter `name`，缺省回落到目录名。
+    pub title: String,
+    pub description: String,
+    /// 公共目录中的绝对路径（前端展示须脱敏）。
+    pub path: String,
+}
+
+/// 列出公共目录里**不属于技能库**的技能。
+///
+/// 判定用与删除侧同一套身份键（目录名 + frontmatter 名），避免「列表说有、删除时又不认」。
+/// 这些技能只展示不纳管：不计入任何 Agent 的技能数、不参与应用/卸载/更新。
+pub fn list_external_shared_skills() -> Result<Vec<ExternalSharedSkill>, String> {
+    let lib = skills_library_dir()?;
+    let known = existing_library_identities(&lib);
+    let root = shared_skills_root();
+    let mut out: Vec<ExternalSharedSkill> = Vec::new();
+    let Ok(entries) = fs::read_dir(&root) else {
+        return Ok(out);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !is_skill_dir(&path) {
+            continue;
+        }
+        let id = entry.file_name().to_string_lossy().to_string();
+        if id.starts_with('.') || id.starts_with("__octopus") {
+            continue;
+        }
+        let doc = read_skill_doc(&path);
+        if known.contains(&skill_identity(&id, &doc)) {
+            continue;
+        }
+        out.push(ExternalSharedSkill {
+            title: if doc.name.trim().is_empty() {
+                id.clone()
+            } else {
+                doc.name.trim().to_string()
+            },
+            description: doc.description,
+            path: path.to_string_lossy().to_string(),
+            id,
+        });
+    }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(out)
+}
+
+/// 把公共目录里的一个外部技能导入技能库（只复制进库，不改动公共目录原条目）。
+pub fn import_external_shared_skill(
+    skill_id: String,
+    tag: String,
+) -> Result<SkillActionResult, String> {
+    let id = skill_id.trim().to_string();
+    let fail = |msg: &str| {
+        Ok(SkillActionResult {
+            ok: false,
+            skill: None,
+            message: msg.to_string(),
+            errors: Vec::new(),
+        })
+    };
+    if !is_plain_entry_name(&id) {
+        return fail("非法的技能标识");
+    }
+    let src = shared_skills_root().join(&id);
+    if !is_skill_dir(&src) {
+        return fail("公共目录里没有这个技能，或它缺少 SKILL.md");
+    }
+
+    let record = match import_skill_dir(&src, Some(&id), SkillSource::Local, None, &tag, None) {
+        Ok(record) => record,
+        Err(e) => {
+            return Ok(SkillActionResult {
+                ok: false,
+                skill: None,
+                message: format!("导入失败: {e}"),
+                errors: vec![e],
+            })
+        }
+    };
+    let message = format!(
+        "已把「{}」从全局目录导入技能库；公共目录里的原条目保持不变",
+        record.title
+    );
+    Ok(SkillActionResult {
+        ok: true,
+        skill: Some(record),
+        message,
+        errors: Vec::new(),
+    })
+}
+
+/// 列出该技能「复制型安装位」所在的 Agent（软链会自动跟随库更新，复制不会）。
+///
+/// 更新技能库之后，这些位置仍然是旧内容，需要用户重新应用一次。这里只负责把话说清楚，
+/// 不自动重写——用户没预期的时候写盘更容易出问题（design D14）。
+fn stale_copy_agents(id: &str, lib_skill_dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let names = managed_entry_names(id, lib_skill_dir);
+    // 公共目录那一份也算一个安装位。这里只判「是不是真实目录副本」：
+    // 无法区分它来自本应用的复制安装还是其它工具，所以不算进 agent 名单，
+    // 由消息文案说明「可能是复制安装」。
+
+    for agent in applied_after_for(id, lib_skill_dir) {
+        let Some(spec) = crate::agents::find(&agent) else {
+            continue;
+        };
+        'roots: for root in spec.skills_roots.iter().map(|&r| expand_tilde(r)) {
+            for name in &names {
+                let path = root.join(name);
+                if let Ok(meta) = fs::symlink_metadata(&path) {
+                    if !meta.file_type().is_symlink() {
+                        out.push(agent.to_string());
+                        break 'roots;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 更新后给用户的追加提示：哪些安装位是复制、不会跟随更新。
+fn stale_copy_note(id: &str, lib_skill_dir: &Path) -> String {
+    let agents = stale_copy_agents(id, lib_skill_dir);
+    let shared_copy = has_real_copy_in_shared(id, lib_skill_dir);
+    let mut parts: Vec<String> = Vec::new();
+    if !agents.is_empty() {
+        parts.push(format!("{} 个 Agent 的复制副本", agents.len()));
+    }
+    if shared_copy {
+        parts.push("公共目录里的真实目录副本（可能是复制安装，也可能来自其它工具）".to_string());
+    }
+    if parts.is_empty() {
+        return String::new();
+    }
+    format!("；{} 未跟随更新，可重新应用一次", parts.join("与"))
+}
+
+/// 公共目录里是否存在该技能的真实目录副本（非软链）。
+fn has_real_copy_in_shared(id: &str, lib_skill_dir: &Path) -> bool {
+    let shared = shared_skills_root();
+    managed_entry_names(id, lib_skill_dir).iter().any(|name| {
+        fs::symlink_metadata(shared.join(name))
+            .map(|meta| !meta.file_type().is_symlink())
+            .unwrap_or(false)
+    })
+}
+
+/// 公共目录重建的结果（备份恢复后的「清理并重建全局技能」）。
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedResyncResult {
+    /// 我们装的、但技能库里已经没有的技能：条目被删除。
+    pub removed: Vec<String>,
+    /// 我们装的、指向已经不对的目标，但库里仍有同名技能：重新链到正确位置。
+    pub relinked: Vec<String>,
+    /// 失败的条目（IO 错误），不影响其余条目。
+    pub errors: Vec<String>,
+}
+
+/// 让公共目录回到与技能库一致的状态（备份恢复后的一键重建）。
+///
+/// 只处理「本应用装的」条目：软链 + 目标在技能库里。指向别处的软链、真实目录
+/// 一律不碰（公共目录是多个工具共用的命名空间，见 design D16）：
+/// - 库里已经没有该技能 → 删掉这条悬空软链；
+/// - 库里还有同名技能、但链接指错地方 → 重新链到 `~/.octopus/skills/<id>`。
+///
+/// 注意：它只能修「公共目录里已经存在的条目」。恢复后公共目录为空（换机场景）时
+/// 无从得知用户此前应用过哪些技能——那是设计取舍（形态即真相），界面要给文字引导。
+pub fn resync_shared_skills() -> Result<SharedResyncResult, String> {
+    let lib = skills_library_dir()?;
+    let root = shared_skills_root();
+    let mut out = SharedResyncResult::default();
+    let Ok(entries) = fs::read_dir(&root) else {
+        return Ok(out);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let id = entry.file_name().to_string_lossy().to_string();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(target) = fs::read_link(&path) else {
+            continue;
+        };
+        // 不是指向技能库的软链：别人的东西，不碰
+        if !target.starts_with(&lib) {
+            continue;
+        }
+        // 目标还在：说明这条链接有效，哪怕内容和库不同也由「未跟随更新」的另一条链路管
+        if fs::symlink_metadata(&target).is_ok() {
+            continue;
+        }
+        let candidate = lib.join(&id);
+        if candidate.is_dir() {
+            if let Err(e) = remove_path_entry(&path)
+                .and_then(|_| crate::platform::symlink_any(&candidate, &path))
+            {
+                out.errors.push(format!("{}：{}", id, e));
+            } else {
+                out.relinked.push(id);
+            }
+        } else if let Err(e) = remove_path_entry(&path) {
+            out.errors.push(format!("{}：{}", id, e));
+        } else {
+            out.removed.push(id);
+        }
+    }
+    out.removed.sort();
+    out.relinked.sort();
+    Ok(out)
+}
+
+/// 检查公共目录与技能库的一致性（备份恢复后使用）。
+///
+/// 备份刻意不收集 `~/.agents/skills`：软链可由技能库重建、复制副本等于库快照、
+/// 外部技能不归本应用管。恢复后技能库变成旧版本，公共目录里可能留下指向已不存在
+/// 目标的悬空软链——这里把它们找出来，提示用户重新应用。
+pub fn shared_skills_needing_resync() -> Result<Vec<String>, String> {
+    let lib = skills_library_dir()?;
+    let root = shared_skills_root();
+    let mut out: Vec<String> = Vec::new();
+    let Ok(entries) = fs::read_dir(&root) else {
+        return Ok(out);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(target) = fs::read_link(&path) else {
+            continue;
+        };
+        // 只关心「本应用装的」那些：指向技能库却已经悬空
+        if !target.starts_with(&lib) {
+            continue;
+        }
+        if fs::symlink_metadata(&target).is_err() {
+            out.push(entry.file_name().to_string_lossy().to_string());
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// 把技能装入或移出公共目录（`~/.agents/skills/<id>`）。
+///
+/// 只操作该技能自己的条目，不触碰公共目录里的其它内容。安装前按最严格规则校验
+/// `SKILL.md`（必须是普通文件），否则读普通文件的 Agent 会看不到这个技能。
+/// 返回是否真的发生了变更（移除时目标不存在返回 `false`）。
+fn apply_skill_to_shared(
+    id: &str,
+    lib_skill_dir: &Path,
+    install: bool,
+    mode: SkillInstallMode,
+    confirmed: bool,
+) -> Result<SharedApplyOutcome, String> {
+    if !is_plain_entry_name(id) {
+        return Err("非法的技能标识".into());
+    }
+    let root = shared_skills_root();
+    if !install {
+        let changed = remove_agent_skill_entry(&root, id)?;
+        return Ok(SharedApplyOutcome {
+            changed,
+            pending_conflict: None,
+            backup_path: None,
+        });
+    }
+
+    if !lib_skill_dir.is_dir() {
+        return Err("技能目录不存在".into());
+    }
+    if !is_skill_dir_strictest(lib_skill_dir) {
+        return Err("SKILL.md 必须是普通文件（不能是软链接），否则部分 Agent 读不到该技能".into());
+    }
+
+    // 目标位置已经有「不是本应用装的」条目：先让调用方拿到冲突清单问用户。
+    let needs_confirm = matches!(
+        shared_entry_kind(id, lib_skill_dir),
+        SharedEntryKind::RealEntry | SharedEntryKind::ForeignLink
+    );
+    if needs_confirm && !confirmed {
+        return Ok(SharedApplyOutcome {
+            changed: false,
+            pending_conflict: shared_conflict_for(id, lib_skill_dir, id),
+            backup_path: None,
+        });
+    }
+
+    // 确认覆盖时先把旧内容挪到备份目录，失败则不碰目标。
+    let backup_path = if needs_confirm {
+        backup_shared_entry(id)?
+    } else {
+        None
+    };
+
+    ensure_skill_install(&root, id, lib_skill_dir, mode)?;
+    Ok(SharedApplyOutcome {
+        changed: true,
+        pending_conflict: None,
+        backup_path: backup_path.map(|p| p.to_string_lossy().to_string()),
+    })
+}
+
 /// Remove `<root>/<entry_name>` whether it is a symlink, real dir, or file.
 /// Returns whether anything was removed.
 fn remove_agent_skill_entry(root: &Path, entry_name: &str) -> Result<bool, String> {
@@ -2026,7 +2870,59 @@ fn remove_agent_skill_entry(root: &Path, entry_name: &str) -> Result<bool, Strin
 struct InstallationSyncOutcome {
     linked: usize,
     unlinked: usize,
+    /// 因为已装到公共目录、该 Agent 通过全局目录直接可见而跳过私有安装的个数。
+    via_shared: usize,
     errors: Vec<String>,
+}
+
+/// 全局已装该技能后，清理读公共目录的 Agent 私有目录里**指向技能库的软链**副本。
+///
+/// 三个条件同时成立才删（design D5）：
+/// 1. 公共目录里确实有本应用安装的同一技能（`ManagedLink`，不是同名真实目录）；
+/// 2. 该 Agent 登记为读取公共目录；
+/// 3. 私有条目是指向技能库对应目录的软链。
+///
+/// 真实目录副本一律不动——那可能是用户手写或其它工具装的，删了就是丢数据。
+/// 返回（删除个数, 错误列表）。
+fn prune_duplicate_private_links(id: &str, lib_skill_dir: &Path) -> (usize, Vec<String>) {
+    let mut removed = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+    if !is_skill_applied_to_shared(id, lib_skill_dir) {
+        return (removed, errors);
+    }
+    let names = managed_entry_names(id, lib_skill_dir);
+    let mut handled_roots: BTreeSet<PathBuf> = BTreeSet::new();
+    for spec in crate::agents::agents() {
+        if !spec.skills_supported || !spec.reads_shared_skills {
+            continue;
+        }
+        for root in spec.skills_roots.iter().map(|&r| expand_tilde(r)) {
+            if !handled_roots.insert(root.clone()) {
+                continue;
+            }
+            for name in &names {
+                let path = root.join(name);
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if !meta.file_type().is_symlink() {
+                    continue;
+                }
+                let Ok(target) = fs::read_link(&path) else {
+                    continue;
+                };
+                if !same_path_target(&target, lib_skill_dir) {
+                    continue;
+                }
+                match remove_agent_skill_entry(&root, name) {
+                    Ok(true) => removed += 1,
+                    Ok(false) => {}
+                    Err(e) => errors.push(format!("{}：{}", spec.name.to_string(), e)),
+                }
+            }
+        }
+    }
+    (removed, errors)
 }
 
 /// 将库技能的安装同步到「恰好等于 `desired`」的最终态：
@@ -2062,10 +2958,23 @@ fn sync_skill_installations(
     let mut errors: Vec<String> = Vec::new();
 
     // Install desired agents (dedupe by physical root for shared configs).
+    // 公共目录已装时，读公共目录的 Agent 不需要（也不应该有）私有副本，
+    // 否则就是同一份技能落两处，后续去重又会把它删掉，白折腾一次。
+    let shared_installed = is_skill_applied_to_shared(id, lib_skill_dir);
     let mut linked = 0usize;
+    let mut via_shared = 0usize;
     let mut ensured_roots: BTreeSet<PathBuf> = BTreeSet::new();
     let mut failed_roots: BTreeSet<PathBuf> = BTreeSet::new();
     for agent in install_targets {
+        if shared_installed
+            && crate::agents::find(agent.as_str())
+                .map(|spec| spec.reads_shared_skills)
+                .unwrap_or(false)
+        {
+            // 已通过公共目录可见，不重复装私有副本
+            via_shared += 1;
+            continue;
+        }
         let target = match targets.iter().find(|t| t.agent == agent.as_str()) {
             Some(t) => t,
             None => {
@@ -2156,17 +3065,31 @@ fn sync_skill_installations(
         }
     }
 
+    // 全局已装该技能时，把读公共目录的 Agent 私有目录里指向技能库的软链清掉，
+    // 让「同一技能只保留全局那一份」成立（只碰软链，真实目录不动）。
+    if shared_installed {
+        let (pruned, mut prune_errors) = prune_duplicate_private_links(id, lib_skill_dir);
+        if pruned > 0 {
+            // 被清理的也算「本次生效」，避免用户看到 0 变化
+            via_shared += pruned;
+        }
+        errors.append(&mut prune_errors);
+    }
+
     InstallationSyncOutcome {
         linked,
         unlinked,
+        via_shared,
         errors,
     }
 }
 
-/// 以一次全新扫描重建某技能的 applied Agent 列表（含 frontmatter 名匹配、排序）。
+/// 以一次全新扫描重建某技能**直接安装**的 Agent 列表（含 frontmatter 名匹配、排序）。
+///
+/// 只包含各 Agent 专用根里的安装；「因为读公共目录而可见」的 Agent 不算（design D2/D16）。
 fn applied_after_for(id: &str, lib_skill_dir: &Path) -> Vec<String> {
     let doc_name = read_skill_doc(lib_skill_dir).name;
-    let applied_after = scan_applied_agents();
+    let applied_after = scan_directly_applied_agents();
     let mut applied: Vec<String> = applied_after
         .get(id)
         .cloned()
@@ -2191,6 +3114,8 @@ pub fn apply_skill_to_agents(
     agents: Vec<String>,
     tag: String,
     install_mode: SkillInstallMode,
+    global_applied: bool,
+    confirmed: bool,
 ) -> Result<SkillApplyResult, String> {
     let id = skill_id.trim().to_string();
     if !is_plain_entry_name(&id) {
@@ -2201,6 +3126,7 @@ pub fn apply_skill_to_agents(
             unlinked: 0,
             message: "非法的技能标识".into(),
             errors: vec![],
+            pending_conflict: None,
         });
     }
 
@@ -2214,15 +3140,48 @@ pub fn apply_skill_to_agents(
             unlinked: 0,
             message: "技能不存在或缺少 SKILL.md".into(),
             errors: vec![],
+            pending_conflict: None,
         });
+    }
+
+    // 0) 先把公共目录同步到目标状态。冲突未确认时立刻返回，本次不写任何盘。
+    let was_global = is_skill_applied_to_shared(&id, &lib_skill_dir);
+    let mut global_linked = 0usize;
+    let mut global_unlinked = 0usize;
+    if global_applied {
+        let shared = apply_skill_to_shared(&id, &lib_skill_dir, true, install_mode, confirmed)?;
+        if let Some(conflict) = shared.pending_conflict {
+            return Ok(SkillApplyResult {
+                ok: false,
+                skill: None,
+                linked: 0,
+                unlinked: 0,
+                message: format!(
+                    "「{}」在公共目录已存在且不是本应用安装的条目；本次未写入任何内容，确认后才能覆盖",
+                    id
+                ),
+                errors: vec![],
+                pending_conflict: Some(conflict),
+            });
+        }
+        if shared.changed {
+            global_linked = 1;
+        }
+    } else if was_global {
+        // 只删「本应用装的软链」；同名真实目录由 `was_global` 的形态判定挡在外面（D16）。
+        if apply_skill_to_shared(&id, &lib_skill_dir, false, install_mode, false)?.changed {
+            global_unlinked = 1;
+        }
     }
 
     // 1) Sync installations first: a failed install must not leave the tag changed
     //    (the dialog is one action; partial failure keeps the old tag so a retry is safe).
+    // 全局是独立开关，不是 Agent：前端若把它混进 agents 列表，这里直接丢弃，
+    // 否则会走到「未知 Agent」分支污染错误列表。
     let desired: BTreeSet<String> = agents
         .iter()
         .map(|a| a.trim().to_string())
-        .filter(|a| !a.is_empty())
+        .filter(|a| !a.is_empty() && a != GLOBAL_SKILLS_TARGET)
         .collect();
     let outcome = sync_skill_installations(&id, &lib_skill_dir, &desired, &desired, install_mode);
 
@@ -2240,21 +3199,37 @@ pub fn apply_skill_to_agents(
     let applied = applied_after_for(&id, &lib_skill_dir);
     let record = build_record(&id, &lib_skill_dir, &meta, &applied, false);
 
+    let linked = outcome.linked + global_linked;
+    let unlinked = outcome.unlinked + global_unlinked;
+    let scope = if global_applied || global_unlinked > 0 {
+        "（含全局）"
+    } else {
+        ""
+    };
+    let shared_note = if outcome.via_shared > 0 {
+        format!("（其中 {} 个通过全局目录生效）", outcome.via_shared)
+    } else {
+        String::new()
+    };
+
     let message = if outcome.errors.is_empty() {
         format!(
-            "已更新「{}」：以{}应用 {} 个、解除 {} 个 Agent",
+            "已更新「{}」{}：以{}应用 {} 个、解除 {} 个 Agent{}",
             record.title,
+            scope,
             install_mode.label(),
-            outcome.linked,
-            outcome.unlinked
+            linked,
+            unlinked,
+            shared_note
         )
     } else {
         format!(
-            "「{}」部分完成：以{}应用 {} 个、解除 {} 个，{} 项未成功；标签未更新",
+            "「{}」部分完成{}：以{}应用 {} 个、解除 {} 个，{} 项未成功；标签未更新",
             record.title,
+            scope,
             install_mode.label(),
-            outcome.linked,
-            outcome.unlinked,
+            linked,
+            unlinked,
             outcome.errors.len()
         )
     };
@@ -2262,10 +3237,11 @@ pub fn apply_skill_to_agents(
     Ok(SkillApplyResult {
         ok: outcome.errors.is_empty(),
         skill: Some(record),
-        linked: outcome.linked,
-        unlinked: outcome.unlinked,
+        linked,
+        unlinked,
         message,
         errors: outcome.errors,
+        pending_conflict: None,
     })
 }
 
@@ -2298,6 +3274,7 @@ pub fn batch_delete_skills(
         let list = list_skills()?;
         return Ok(BatchSkillResult {
             missing_upstream: Vec::new(),
+            pending_conflicts: Vec::new(),
             ok: false,
             succeeded: 0,
             failed: 0,
@@ -2314,7 +3291,8 @@ pub fn batch_delete_skills(
     let mut errors: Vec<String> = Vec::new();
     for id in &ids {
         let mut copy_errors: Vec<String> = Vec::new();
-        match delete_skill_core(id, delete_agent_copies, &mut copy_errors) {
+        let mut skipped_real = 0usize;
+        match delete_skill_core(id, delete_agent_copies, &mut copy_errors, &mut skipped_real) {
             Ok(true) => {
                 succeeded += 1;
                 // 副本清理失败不影响删除结果，但需逐条提示。
@@ -2344,6 +3322,7 @@ pub fn batch_delete_skills(
     }
     Ok(BatchSkillResult {
         missing_upstream: Vec::new(),
+        pending_conflicts: Vec::new(),
         ok: failed == 0,
         succeeded,
         failed,
@@ -2370,12 +3349,15 @@ pub fn batch_apply_skills_to_agents(
     agents: Vec<String>,
     mode: BatchApplyMode,
     install_mode: SkillInstallMode,
+    global_applied: bool,
+    confirmed: bool,
 ) -> Result<BatchSkillResult, String> {
     let ids = sanitize_id_batch(&skill_ids);
     if ids.is_empty() {
         let list = list_skills()?;
         return Ok(BatchSkillResult {
             missing_upstream: Vec::new(),
+            pending_conflicts: Vec::new(),
             ok: false,
             succeeded: 0,
             failed: 0,
@@ -2396,6 +3378,7 @@ pub fn batch_apply_skills_to_agents(
         let list = list_skills()?;
         return Ok(BatchSkillResult {
             missing_upstream: Vec::new(),
+            pending_conflicts: Vec::new(),
             ok: false,
             succeeded: 0,
             failed: 0,
@@ -2407,8 +3390,41 @@ pub fn batch_apply_skills_to_agents(
     }
 
     let lib = skills_library_dir()?;
+
+    // 勾了全局先整批预检冲突：任何一个技能在公共目录有非本应用安装的同名条目，
+    // 就整批挂起等确认，避免装到一半才撞上冲突（与单条应用语义一致）。
+    if global_applied && !confirmed {
+        let mut conflicts: Vec<SharedConflict> = Vec::new();
+        for id in &ids {
+            let lib_skill_dir = lib.join(id);
+            if !lib_skill_dir.starts_with(&lib) || !is_skill_dir(&lib_skill_dir) {
+                continue;
+            }
+            if let Some(conflict) = shared_conflict_for(id, &lib_skill_dir, id) {
+                conflicts.push(conflict);
+            }
+        }
+        if !conflicts.is_empty() {
+            let total = conflicts.len();
+            let list = list_skills()?;
+            return Ok(BatchSkillResult {
+                ok: false,
+                succeeded: 0,
+                failed: 0,
+                skipped: 0,
+                skills: list.skills,
+                message: format!(
+                    "{total} 个技能在公共目录已有同名条目；本次未写入任何内容，确认后才能覆盖"
+                ),
+                errors: Vec::new(),
+                missing_upstream: Vec::new(),
+                pending_conflicts: conflicts,
+            });
+        }
+    }
+
     // 追加模式需要每个技能的当前应用集，先做一次全量扫描避免重复 IO。
-    let applied_map = scan_applied_agents();
+    let applied_map = scan_directly_applied_agents();
 
     let mut succeeded = 0usize;
     let mut failed = 0usize;
@@ -2419,6 +3435,29 @@ pub fn batch_apply_skills_to_agents(
             failed += 1;
             errors.push(format!("「{}」：技能不存在或缺少 SKILL.md", id));
             continue;
+        }
+
+        // 全局目标：Replace 决定最终态（未勾 = 移除全局），Add 只加不减。
+        if global_applied {
+            match apply_skill_to_shared(id, &lib_skill_dir, true, install_mode, confirmed) {
+                Ok(outcome) if outcome.pending_conflict.is_none() => {}
+                Ok(_) => {
+                    failed += 1;
+                    errors.push(format!("「{}」：公共目录存在未确认的同名条目", id));
+                    continue;
+                }
+                Err(e) => {
+                    failed += 1;
+                    errors.push(format!("「{}」：{}", id, e));
+                    continue;
+                }
+            }
+        } else if mode == BatchApplyMode::Replace {
+            if let Err(e) = apply_skill_to_shared(id, &lib_skill_dir, false, install_mode, false) {
+                failed += 1;
+                errors.push(format!("「{}」：{}", id, e));
+                continue;
+            }
         }
 
         // 计算该技能的目标最终态。
@@ -2485,6 +3524,7 @@ pub fn batch_apply_skills_to_agents(
     };
     Ok(BatchSkillResult {
         missing_upstream: Vec::new(),
+        pending_conflicts: Vec::new(),
         ok: failed == 0,
         succeeded,
         failed,
@@ -2509,6 +3549,7 @@ pub fn batch_set_skill_tag(
         let list = list_skills()?;
         return Ok(BatchSkillResult {
             missing_upstream: Vec::new(),
+            pending_conflicts: Vec::new(),
             ok: false,
             succeeded: 0,
             failed: 0,
@@ -2560,6 +3601,7 @@ pub fn batch_set_skill_tag(
     };
     Ok(BatchSkillResult {
         missing_upstream: Vec::new(),
+        pending_conflicts: Vec::new(),
         ok: failed == 0,
         succeeded,
         failed,
@@ -2728,6 +3770,7 @@ pub fn export_skills_to_dir(
         let list = list_skills()?;
         return Ok(BatchSkillResult {
             missing_upstream: Vec::new(),
+            pending_conflicts: Vec::new(),
             ok: false,
             succeeded: 0,
             failed: 0,
@@ -2777,6 +3820,7 @@ pub fn export_skills_to_dir(
     // 跳过是用户“不勾选覆盖”的预期结果，不参与成败判定。
     Ok(BatchSkillResult {
         missing_upstream: Vec::new(),
+        pending_conflicts: Vec::new(),
         ok: failed == 0,
         succeeded,
         failed,
@@ -4252,6 +5296,7 @@ pub fn import_repo_candidates(
         let list = list_skills()?;
         return Ok(BatchSkillResult {
             missing_upstream: Vec::new(),
+            pending_conflicts: Vec::new(),
             ok: false,
             succeeded: 0,
             failed: 0,
@@ -4374,6 +5419,7 @@ pub fn import_repo_candidates(
 
     Ok(BatchSkillResult {
         missing_upstream: Vec::new(),
+        pending_conflicts: Vec::new(),
         ok: failed == 0,
         succeeded,
         failed,
@@ -4613,11 +5659,12 @@ pub fn update_skill(skill_id: String) -> Result<SkillActionResult, String> {
     let applied = applied_after_for(&id, &dest);
     let record = build_record(&id, &dest, &meta2, &applied, false);
     let title = record.title.clone();
+    let note = stale_copy_note(&id, &dest);
     Ok(SkillActionResult {
         errors: Vec::new(),
         ok: true,
         skill: Some(record),
-        message: format!("已将「{}」更新到远端最新", title),
+        message: format!("已将「{}」更新到远端最新{}", title, note),
     })
 }
 
@@ -4838,6 +5885,7 @@ pub fn update_skills_batch(ids: Vec<String>) -> Result<BatchSkillResult, String>
         message,
         errors,
         missing_upstream,
+        pending_conflicts: Vec::new(),
     })
 }
 
@@ -5291,6 +6339,1140 @@ body
             target.roots,
             vec![crate::platform::expand_home("~/.omo/agent/skills").unwrap()]
         );
+    }
+
+    /// 在 `root` 下造一个最小可用技能目录。
+    #[test]
+    fn global_target_identity_never_collides_with_an_agent() {
+        assert_eq!(GLOBAL_SKILLS_TARGET, "__global");
+        assert!(
+            crate::agents::find(GLOBAL_SKILLS_TARGET).is_none(),
+            "全局目标不得被当成已注册 Agent"
+        );
+        for spec in crate::agents::agents() {
+            assert_ne!(spec.name, GLOBAL_SKILLS_TARGET);
+            assert_ne!(spec.display_name, "全局");
+        }
+    }
+
+    #[test]
+    fn shared_skills_root_is_the_cross_agent_directory() {
+        // 展开后必须落在 `.../.agents/skills`，与各 Agent 的专用根区分开。
+        assert!(shared_skills_root().ends_with(".agents/skills"));
+        // 任何 Agent 的专用根都不得等于公共目录（否则写位与公共位会糊在一起）
+        for spec in crate::agents::agents() {
+            for root in spec.skills_roots {
+                assert_ne!(
+                    expand_tilde(root),
+                    shared_skills_root(),
+                    "{} 的专用根不能是公共目录",
+                    spec.name
+                );
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn apply_skill_to_shared_links_copies_and_removes() {
+        let home = TempHome::new("shared-apply");
+        let lib_skill = home.path.join(".octopus/skills/demo");
+        fs::create_dir_all(&lib_skill).unwrap();
+        fs::write(lib_skill.join("SKILL.md"), "---\nname: demo\n---\n").unwrap();
+
+        let installed = shared_skills_root().join("demo");
+
+        // 1) 软链接安装：条目是软链且指向技能库
+        apply_skill_to_shared("demo", &lib_skill, true, SkillInstallMode::Link, false).unwrap();
+        let meta = fs::symlink_metadata(&installed).unwrap();
+        assert!(meta.file_type().is_symlink(), "软链安装后条目应是软链");
+        assert_eq!(
+            fs::canonicalize(fs::read_link(&installed).unwrap()).unwrap(),
+            fs::canonicalize(&lib_skill).unwrap(),
+            "read_link 必须指向技能库"
+        );
+
+        // 2) 移除：条目消失
+        assert!(
+            apply_skill_to_shared("demo", &lib_skill, false, SkillInstallMode::Link, false)
+                .unwrap()
+                .changed
+        );
+        assert!(!installed.exists());
+
+        // 3) 复制安装：条目是真实目录
+        apply_skill_to_shared("demo", &lib_skill, true, SkillInstallMode::Copy, false).unwrap();
+        let meta = fs::symlink_metadata(&installed).unwrap();
+        assert!(!meta.file_type().is_symlink(), "复制安装后不应是软链");
+        assert!(meta.file_type().is_dir(), "复制安装后应是真实目录");
+        assert!(installed.join("SKILL.md").exists());
+
+        // 4) 再装一个别的技能，确认移除 demo 不波及它
+        let other_lib = home.path.join(".octopus/skills/other");
+        fs::create_dir_all(&other_lib).unwrap();
+        fs::write(other_lib.join("SKILL.md"), "---\nname: other\n---\n").unwrap();
+        apply_skill_to_shared("other", &other_lib, true, SkillInstallMode::Link, false).unwrap();
+
+        let other = shared_skills_root().join("other");
+        assert!(other.exists());
+        assert!(
+            apply_skill_to_shared("demo", &lib_skill, false, SkillInstallMode::Link, false)
+                .unwrap()
+                .changed
+        );
+        assert!(!installed.exists(), "demo 应被移除");
+        assert!(other.exists(), "移除 demo 不得波及 other");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn apply_skill_to_shared_rejects_symlinked_skill_md() {
+        let home = TempHome::new("shared-strict");
+        let bad = home.path.join(".octopus/skills/bad");
+        fs::create_dir_all(&bad).unwrap();
+        let real_md = home.path.join("real-skill.md");
+        fs::write(&real_md, "---\nname: bad\n---\n").unwrap();
+        std::os::unix::fs::symlink(&real_md, bad.join("SKILL.md")).unwrap();
+
+        let err = apply_skill_to_shared("bad", &bad, true, SkillInstallMode::Link, false)
+            .expect_err("SKILL.md 为软链时必须拒绝安装");
+        assert!(
+            err.contains("SKILL.md"),
+            "错误信息应指明 SKILL.md 问题: {err}"
+        );
+        assert!(
+            !shared_skills_root().join("bad").exists(),
+            "被拒绝时不得在公共目录留下任何条目"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn shared_entry_kind_classifies_all_four_states() {
+        let home = TempHome::new("shared-kind");
+        let lib = home.path.join(".octopus/skills/demo");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(lib.join("SKILL.md"), "---\nname: demo\n---\n").unwrap();
+        let shared = shared_skills_root();
+        fs::create_dir_all(&shared).unwrap();
+
+        // 1) 不存在
+        assert_eq!(shared_entry_kind("demo", &lib), SharedEntryKind::Missing);
+
+        // 2) 指向技能库的软链 -> ManagedLink
+        std::os::unix::fs::symlink(&lib, shared.join("demo")).unwrap();
+        assert_eq!(
+            shared_entry_kind("demo", &lib),
+            SharedEntryKind::ManagedLink
+        );
+
+        // 3) 软链指向别处 -> ForeignLink
+        let elsewhere = home.path.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::remove_file(shared.join("demo")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, shared.join("demo")).unwrap();
+        assert_eq!(
+            shared_entry_kind("demo", &lib),
+            SharedEntryKind::ForeignLink
+        );
+
+        // 4) 真实目录 -> RealEntry
+        fs::remove_file(shared.join("demo")).unwrap();
+        fs::create_dir_all(shared.join("demo")).unwrap();
+        fs::write(shared.join("demo").join("SKILL.md"), "x").unwrap();
+        assert_eq!(shared_entry_kind("demo", &lib), SharedEntryKind::RealEntry);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn shared_conflict_only_for_entries_we_do_not_own() {
+        let home = TempHome::new("shared-conflict");
+        let lib = home.path.join(".octopus/skills/demo");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(lib.join("SKILL.md"), "---\nname: demo\n---\n").unwrap();
+        let shared = shared_skills_root();
+        fs::create_dir_all(&shared).unwrap();
+
+        // 缺失不产生冲突
+        assert!(shared_conflict_for("demo", &lib, "Demo").is_none());
+
+        // 本应用装的软链不产生冲突
+        std::os::unix::fs::symlink(&lib, shared.join("demo")).unwrap();
+        assert!(
+            shared_conflict_for("demo", &lib, "Demo").is_none(),
+            "指向技能库的软链不应当被当成冲突"
+        );
+        fs::remove_file(shared.join("demo")).unwrap();
+
+        // 真实目录产生冲突，并带上文件数与路径
+        fs::create_dir_all(shared.join("demo")).unwrap();
+        fs::write(shared.join("demo").join("SKILL.md"), "x").unwrap();
+        fs::write(shared.join("demo").join("extra.txt"), "y").unwrap();
+        let conflict = shared_conflict_for("demo", &lib, "Demo").expect("真实目录应产生冲突");
+        assert_eq!(conflict.kind, SharedEntryKind::RealEntry);
+        assert_eq!(conflict.id, "demo");
+        assert_eq!(conflict.title, "Demo");
+        assert_eq!(conflict.file_count, 2);
+        assert!(conflict.path.ends_with("demo"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn shared_install_requires_confirmation_and_backs_up_old_content() {
+        let home = TempHome::new("shared-backup");
+        let lib = home.path.join(".octopus/skills/demo");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(lib.join("SKILL.md"), "---\nname: demo\n---\n# new\n").unwrap();
+
+        let shared = shared_skills_root();
+        // 外部工具装了一个同名真实目录
+        fs::create_dir_all(shared.join("demo")).unwrap();
+        fs::write(shared.join("demo").join("SKILL.md"), "# old external\n").unwrap();
+        fs::write(shared.join("demo").join("lock.txt"), "hash\n").unwrap();
+
+        // 1) 未确认：不动盘，返回冲突清单
+        let out = apply_skill_to_shared("demo", &lib, true, SkillInstallMode::Link, false).unwrap();
+        assert!(!out.changed, "未确认时不得写盘");
+        let conflict = out.pending_conflict.expect("应返回冲突清单");
+        assert_eq!(conflict.kind, SharedEntryKind::RealEntry);
+        assert_eq!(conflict.file_count, 2);
+        assert!(out.backup_path.is_none());
+        assert_eq!(
+            fs::read_to_string(shared.join("demo").join("SKILL.md")).unwrap(),
+            "# old external\n",
+            "未确认时目标内容必须原样保留"
+        );
+        assert!(shared.join("demo").join("lock.txt").exists());
+
+        // 2) 确认：旧内容进备份，目标变成指向技能库的软链
+        let out = apply_skill_to_shared("demo", &lib, true, SkillInstallMode::Link, true).unwrap();
+        assert!(out.changed);
+        let backup = out.backup_path.expect("应返回备份路径");
+        assert!(backup.contains("skills-conflict-backup"), "backup={backup}");
+        assert_eq!(
+            fs::read_to_string(format!("{backup}/SKILL.md")).unwrap(),
+            "# old external\n",
+            "备份里应是覆盖前的内容"
+        );
+        assert!(std::path::Path::new(&backup).join("lock.txt").exists());
+        let meta = fs::symlink_metadata(shared.join("demo")).unwrap();
+        assert!(meta.file_type().is_symlink(), "覆盖后应是软链");
+        assert_eq!(
+            fs::canonicalize(fs::read_link(shared.join("demo")).unwrap()).unwrap(),
+            fs::canonicalize(&lib).unwrap()
+        );
+
+        // 3) 重复安装本应用自己的软链：不需要确认、不产生备份
+        let out = apply_skill_to_shared("demo", &lib, true, SkillInstallMode::Link, false).unwrap();
+        assert!(out.changed);
+        assert!(out.pending_conflict.is_none(), "自己装的软链不算冲突");
+        assert!(out.backup_path.is_none(), "自己装的软链不产生备份");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn applied_to_shared_requires_a_managed_symlink_not_just_a_name_match() {
+        let home = TempHome::new("shared-applied-kind");
+        let lib = home.path.join(".octopus/skills/demo");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(lib.join("SKILL.md"), "---\nname: demo\n---\n").unwrap();
+        let shared = shared_skills_root();
+        fs::create_dir_all(&shared).unwrap();
+
+        // 不存在 -> 未应用
+        assert!(!is_skill_applied_to_shared("demo", &lib));
+
+        // 指向技能库的软链 -> 已应用
+        std::os::unix::fs::symlink(&lib, shared.join("demo")).unwrap();
+        assert!(is_skill_applied_to_shared("demo", &lib));
+        fs::remove_file(shared.join("demo")).unwrap();
+
+        // 同名真实目录（外部工具装的）-> 未应用：取消全局不能删它
+        fs::create_dir_all(shared.join("demo")).unwrap();
+        fs::write(shared.join("demo").join("SKILL.md"), "# external\n").unwrap();
+        assert!(
+            !is_skill_applied_to_shared("demo", &lib),
+            "同名真实目录不得被当成已应用"
+        );
+
+        // 软链指向别处 -> 未应用
+        fs::remove_dir_all(shared.join("demo")).unwrap();
+        let elsewhere = home.path.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, shared.join("demo")).unwrap();
+        assert!(!is_skill_applied_to_shared("demo", &lib));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn build_record_marks_global_applied_only_for_managed_links() {
+        let home = TempHome::new("record-global");
+        let lib = home.path.join(".octopus/skills/demo");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(lib.join("SKILL.md"), "---\nname: demo\n---\n").unwrap();
+        let meta = default_local_meta();
+
+        // 公共目录里没有该技能：既不是已应用，也没有同名占位条目
+        let record = build_record("demo", &lib, &meta, &[], false);
+        assert!(!record.global_applied);
+        assert!(!record.shared_foreign_entry);
+
+        // 同名真实目录（外部工具装的）：不算已应用，但要让界面知道「有东西同名挡着」
+        let shared = shared_skills_root();
+        fs::create_dir_all(shared.join("demo")).unwrap();
+        fs::write(shared.join("demo").join("SKILL.md"), "x").unwrap();
+        let record = build_record("demo", &lib, &meta, &[], false);
+        assert!(
+            !record.global_applied,
+            "同名真实目录不得把 globalApplied 标为 true"
+        );
+        assert!(
+            record.shared_foreign_entry,
+            "同名真实目录必须让界面提示「公共目录存在同名条目」"
+        );
+
+        // 软链但指向别处：同样不是我的，同样要提示
+        fs::remove_dir_all(shared.join("demo")).unwrap();
+        let elsewhere = home.path.join("elsewhere-demo");
+        fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, shared.join("demo")).unwrap();
+        let record = build_record("demo", &lib, &meta, &[], false);
+        assert!(!record.global_applied);
+        assert!(record.shared_foreign_entry);
+
+        // 指向技能库的软链：才算已应用，且没有外部占位条目
+        fs::remove_file(shared.join("demo")).unwrap();
+        std::os::unix::fs::symlink(&lib, shared.join("demo")).unwrap();
+        let record = build_record("demo", &lib, &meta, &[], false);
+        assert!(record.global_applied);
+        assert!(!record.shared_foreign_entry);
+    }
+
+    /// 准备一个只有 demo 技能的最小技能库（TempHome 下 `~/.octopus/skills`）。
+    #[cfg(not(windows))]
+    fn seed_library_demo(home: &TempHome) -> PathBuf {
+        let lib = home.path.join(".octopus/skills");
+        let skill = lib.join("demo");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(skill.join("SKILL.md"), "---\nname: demo\n---\n").unwrap();
+        skill
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn apply_skill_to_agents_installs_and_removes_the_global_entry() {
+        let home = TempHome::new("apply-global");
+        seed_library_demo(&home);
+
+        // 应用到全局 + codex
+        let res = apply_skill_to_agents(
+            "demo".into(),
+            vec!["codex".into()],
+            String::new(),
+            SkillInstallMode::Link,
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(res.ok, "errors={:?}", res.errors);
+        let record = res.skill.expect("应返回刷新后的记录");
+        assert!(record.global_applied, "globalApplied 应为 true");
+        assert!(shared_skills_root().join("demo").exists());
+        // 全局装好之后，读公共目录的 codex 不再落私有副本（同一技能只保留一份）
+        assert!(
+            !home.path.join(".codex/skills/demo").exists(),
+            "读公共目录的 Agent 不应再装私有副本"
+        );
+        // 因此 codex 不算「直接安装」，但仍能通过公共目录看到该技能
+        assert!(
+            record.applied_agents.is_empty(),
+            "applied_agents={:?}",
+            record.applied_agents
+        );
+        assert_eq!(count_agent_skills("codex"), 1);
+
+        // 只取消全局：公共目录条目消失，codex 的独立安装保留
+        let res = apply_skill_to_agents(
+            "demo".into(),
+            vec!["codex".into()],
+            String::new(),
+            SkillInstallMode::Link,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(res.ok, "errors={:?}", res.errors);
+        let record = res.skill.expect("应返回刷新后的记录");
+        assert!(!record.global_applied);
+        assert!(
+            !shared_skills_root().join("demo").exists(),
+            "取消全局后公共目录条目应消失"
+        );
+        // 全局没了，codex 又被显式勾选 -> 重新落一份私有副本
+        assert!(
+            home.path.join(".codex/skills/demo").exists(),
+            "取消全局后 codex 应重新获得私有副本"
+        );
+        assert_eq!(record.applied_agents, vec!["codex".to_string()]);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn apply_skill_to_agents_returns_pending_conflict_and_writes_nothing() {
+        let home = TempHome::new("apply-global-conflict");
+        seed_library_demo(&home);
+        let shared = shared_skills_root();
+        fs::create_dir_all(shared.join("demo")).unwrap();
+        fs::write(shared.join("demo").join("SKILL.md"), "# external\n").unwrap();
+
+        let res = apply_skill_to_agents(
+            "demo".into(),
+            vec!["codex".into()],
+            String::new(),
+            SkillInstallMode::Link,
+            true,
+            false,
+        )
+        .unwrap();
+
+        assert!(!res.ok);
+        let conflict = res.pending_conflict.expect("应返回待确认冲突");
+        assert_eq!(conflict.kind, SharedEntryKind::RealEntry);
+        // 冲突时整次动作都不落地：公共目录原样，agent 也没有被装
+        assert_eq!(
+            fs::read_to_string(shared.join("demo").join("SKILL.md")).unwrap(),
+            "# external\n"
+        );
+        assert!(
+            !home.path.join(".codex/skills/demo").exists(),
+            "需要确认时不得先写 agent 目录"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn batch_apply_global_hangs_whole_batch_on_conflict_then_installs_all() {
+        let home = TempHome::new("batch-global");
+        seed_library_demo(&home);
+        let lib = home.path.join(".octopus/skills");
+        let second = lib.join("second");
+        fs::create_dir_all(&second).unwrap();
+        fs::write(second.join("SKILL.md"), "---\nname: second\n---\n").unwrap();
+
+        // 公共目录里 demo 已有外部工具装的真实目录
+        let shared = shared_skills_root();
+        fs::create_dir_all(shared.join("demo")).unwrap();
+        fs::write(shared.join("demo").join("SKILL.md"), "# external\n").unwrap();
+
+        let ids = vec!["demo".to_string(), "second".to_string()];
+        let agents = vec!["codex".to_string()];
+
+        // 1) 未确认：整批挂起，一个都不装
+        let res = batch_apply_skills_to_agents(
+            ids.clone(),
+            agents.clone(),
+            BatchApplyMode::Add,
+            SkillInstallMode::Link,
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(!res.ok);
+        assert_eq!(res.pending_conflicts.len(), 1);
+        assert_eq!(res.pending_conflicts[0].id, "demo");
+        assert!(
+            !shared.join("second").exists(),
+            "整批挂起时不得安装任何一个技能"
+        );
+        assert!(
+            !home.path.join(".codex/skills/second").exists(),
+            "整批挂起时也不得写 agent 目录"
+        );
+
+        // 2) 确认后：两个技能都装到全局
+        let res = batch_apply_skills_to_agents(
+            ids,
+            agents,
+            BatchApplyMode::Add,
+            SkillInstallMode::Link,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(res.ok, "errors={:?}", res.errors);
+        assert_eq!(res.succeeded, 2);
+        assert!(shared.join("demo").exists());
+        assert!(shared.join("second").exists());
+        assert!(
+            home.path.join(".octopus/skills-conflict-backup").is_dir(),
+            "覆盖冲突条目时应产生备份目录"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn global_install_prunes_managed_symlinks_but_keeps_the_skill_visible() {
+        let home = TempHome::new("prune-links");
+        seed_library_demo(&home);
+        let lib_skill = home.path.join(".octopus/skills/demo");
+
+        let codex_root = home.path.join(".codex/skills");
+        fs::create_dir_all(&codex_root).unwrap();
+        std::os::unix::fs::symlink(&lib_skill, codex_root.join("demo")).unwrap();
+
+        let res = apply_skill_to_agents(
+            "demo".into(),
+            vec![],
+            String::new(),
+            SkillInstallMode::Link,
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(res.ok, "errors={:?}", res.errors);
+
+        assert!(shared_skills_root().join("demo").exists());
+        assert!(
+            !codex_root.join("demo").exists(),
+            "codex 指向技能库的软链副本应被清理"
+        );
+        // 关键：清理后 codex 仍然可见（来自公共目录），不是丢了技能
+        assert_eq!(count_agent_skills("codex"), 1);
+        assert_eq!(
+            list_agent_skills("codex")[0].id,
+            "demo",
+            "codex 应通过公共目录继续看到 demo"
+        );
+    }
+
+    /// 4.1 / 4.2 守门测试：三条件清理只该动「读公共目录 + 指向技能库的软链」这一种副本。
+    ///
+    /// 这里覆盖四种副本形态，任何一条判定写错都会让它被误删：
+    /// `workbuddy` / `claude-code` 真实目录（不读公共目录）
+    /// `codex` 真实目录（读公共目录但副本不是软链）
+    /// `pi` 指向技能库的软链（唯一该被清掉的）
+    /// `trae-cn` 指向别处的软链（读公共目录，但不是本应用装的）
+    #[cfg(not(windows))]
+    #[test]
+    fn prune_only_cleans_managed_symlinks_of_shared_reading_agents() {
+        let home = TempHome::new("prune-scope");
+        seed_library_demo(&home);
+        let lib_skill = home.path.join(".octopus/skills/demo");
+
+        // 先把技能装进公共目录（ManagedLink）
+        apply_skill_to_shared("demo", &lib_skill, true, SkillInstallMode::Link, false).unwrap();
+        assert!(is_skill_applied_to_shared("demo", &lib_skill));
+
+        let mut keep: Vec<PathBuf> = Vec::new();
+        for dir in [".workbuddy/skills", ".claude/skills"] {
+            let path = home.path.join(dir).join("demo");
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("SKILL.md"), "---\nname: demo\n---\n").unwrap();
+            fs::write(path.join("notes.txt"), "keep\n").unwrap();
+            keep.push(path);
+        }
+        let codex_real = home.path.join(".codex/skills/demo");
+        fs::create_dir_all(&codex_real).unwrap();
+        fs::write(codex_real.join("SKILL.md"), "---\nname: demo\n---\n").unwrap();
+        keep.push(codex_real);
+
+        let pi_root = home.path.join(".pi/agent/skills");
+        fs::create_dir_all(&pi_root).unwrap();
+        std::os::unix::fs::symlink(&lib_skill, pi_root.join("demo")).unwrap();
+
+        let trae_root = home.path.join(".trae-cn/skills");
+        fs::create_dir_all(&trae_root).unwrap();
+        let elsewhere = home.path.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, trae_root.join("demo")).unwrap();
+
+        let (removed, errors) = prune_duplicate_private_links("demo", &lib_skill);
+        assert!(errors.is_empty(), "errors={errors:?}");
+        assert_eq!(removed, 1, "只该清理 pi 那一个「指向技能库的软链」副本");
+
+        for path in &keep {
+            assert!(
+                path.join("SKILL.md").exists(),
+                "{} 被误删",
+                path.to_string_lossy().to_string()
+            );
+        }
+        assert!(keep[0].join("notes.txt").exists(), "真实目录内容不得被动");
+        assert!(!pi_root.join("demo").exists(), "pi 的软链副本应被清理");
+        assert!(
+            trae_root.join("demo").exists(),
+            "指向别处的软链不归本应用所有，不得清理"
+        );
+    }
+
+    /// 4.2 端到端：勾「全局」并保留 workbuddy 勾选时，它不能因为公共目录有同名而丢掉技能。
+    #[cfg(not(windows))]
+    #[test]
+    fn global_install_keeps_skill_for_agents_that_do_not_read_shared() {
+        let home = TempHome::new("prune-keep-workbuddy");
+        seed_library_demo(&home);
+        let wb = home.path.join(".workbuddy/skills/demo");
+        fs::create_dir_all(&wb).unwrap();
+        fs::write(wb.join("SKILL.md"), "---\nname: demo\n---\n").unwrap();
+
+        let res = apply_skill_to_agents(
+            "demo".into(),
+            vec!["workbuddy".to_string()],
+            String::new(),
+            SkillInstallMode::Link,
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(res.ok, "errors={:?}", res.errors);
+        assert!(shared_skills_root().join("demo").exists());
+        // workbuddy 不读公共目录，必须仍然能在自己的目录里看到该技能
+        assert_eq!(count_agent_skills("workbuddy"), 1);
+    }
+
+    /// 4.3：删除库技能时只清软链副本，用户手写的同名真实目录必须保留。
+    #[cfg(not(windows))]
+    #[test]
+    fn delete_skill_keeps_real_dir_copies_and_clears_symlinks() {
+        let home = TempHome::new("delete-scope");
+        let lib_skill = seed_library_demo(&home);
+
+        // codex：指向技能库的软链（应被清掉）
+        let codex_root = home.path.join(".codex/skills");
+        fs::create_dir_all(&codex_root).unwrap();
+        std::os::unix::fs::symlink(&lib_skill, codex_root.join("demo")).unwrap();
+
+        // workbuddy：用户手写的同名真实目录（必须保留）
+        let wb = home.path.join(".workbuddy/skills/demo");
+        fs::create_dir_all(&wb).unwrap();
+        fs::write(
+            wb.join("SKILL.md"),
+            "---\nname: demo\n---\n# hand written\n",
+        )
+        .unwrap();
+        fs::write(wb.join("notes.txt"), "keep\n").unwrap();
+
+        let res = delete_skill("demo".to_string(), true).unwrap();
+        assert!(res.ok, "message={}", res.message);
+        assert!(
+            !codex_root.join("demo").exists(),
+            "指向技能库的软链副本应被清除"
+        );
+        assert!(wb.join("SKILL.md").exists(), "真实目录副本不得被删除");
+        assert!(
+            wb.join("notes.txt").exists(),
+            "真实目录里的其它文件不得被动"
+        );
+        assert!(
+            res.message.contains("真实目录副本"),
+            "消息应告知有真实副本保留：{}",
+            res.message
+        );
+    }
+
+    /// 4.4：手动合并删掉真实目录副本；前置条件不满足时给可读原因。
+    #[cfg(not(windows))]
+    #[test]
+    fn merge_private_copy_requires_global_and_shared_reading_agent() {
+        let home = TempHome::new("merge-copy");
+        let lib_skill = seed_library_demo(&home);
+
+        let codex_root = home.path.join(".codex/skills");
+        let codex_copy = codex_root.join("demo");
+        fs::create_dir_all(&codex_copy).unwrap();
+        fs::write(
+            codex_copy.join("SKILL.md"),
+            "---\nname: demo\n---\n# hand\n",
+        )
+        .unwrap();
+
+        // 1) 全局还没装 -> 拒绝
+        let res = merge_private_copy_into_shared("demo".into(), "codex".into()).unwrap();
+        assert!(!res.ok);
+        assert!(res.message.contains("先应用到全局"), "{}", res.message);
+        assert!(codex_copy.join("SKILL.md").exists());
+
+        // 2) 不读公共目录的 Agent -> 拒绝
+        apply_skill_to_shared("demo", &lib_skill, true, SkillInstallMode::Link, false).unwrap();
+        let res = merge_private_copy_into_shared("demo".into(), "workbuddy".into()).unwrap();
+        assert!(!res.ok);
+        assert!(res.message.contains("不读取公共目录"), "{}", res.message);
+
+        // 3) 正常合并：真实目录副本被移走（先进备份区），Agent 改由全局提供
+        let res = merge_private_copy_into_shared("demo".into(), "codex".into()).unwrap();
+        assert!(res.ok, "message={} errors={:?}", res.message, res.errors);
+        assert!(!codex_copy.exists(), "私有真实目录副本应被移除");
+        // 内容可从冲突备份区找回
+        let backup_root = home.path.join(".octopus/skills-conflict-backup");
+        assert!(backup_root.is_dir(), "手动合并必须留下备份");
+        let mut found = false;
+        for entry in fs::read_dir(&backup_root).unwrap().flatten() {
+            if entry.path().join("SKILL.md").is_file() {
+                found = true;
+            }
+        }
+        assert!(found, "备份区里应能找回被合并掉的副本");
+        assert_eq!(
+            count_agent_skills("codex"),
+            1,
+            "codex 仍应通过全局看到该技能"
+        );
+
+        // 4) 再合并一次 -> 没有可合并的副本
+        let res = merge_private_copy_into_shared("demo".into(), "codex".into()).unwrap();
+        assert!(!res.ok);
+        assert!(res.message.contains("没有可合并"), "{}", res.message);
+    }
+
+    /// 4.4：「与全局重复」的 Agent 名单只包含读公共目录且私有目录还留着副本的。
+    #[cfg(not(windows))]
+    #[test]
+    fn duplicate_copies_lists_only_shared_reading_agents_with_leftovers() {
+        let home = TempHome::new("dup-list");
+        let lib_skill = seed_library_demo(&home);
+        apply_skill_to_shared("demo", &lib_skill, true, SkillInstallMode::Link, false).unwrap();
+
+        assert!(
+            duplicate_private_copies("demo", &lib_skill).is_empty(),
+            "没有私有副本时不应列出任何 Agent"
+        );
+
+        // codex 读公共目录 + 真实目录副本 -> 应被列出
+        let codex_copy = home.path.join(".codex/skills/demo");
+        fs::create_dir_all(&codex_copy).unwrap();
+        fs::write(codex_copy.join("SKILL.md"), "---\nname: demo\n---\n").unwrap();
+
+        // workbuddy 不读公共目录 -> 不应被列出
+        let wb_copy = home.path.join(".workbuddy/skills/demo");
+        fs::create_dir_all(&wb_copy).unwrap();
+        fs::write(wb_copy.join("SKILL.md"), "---\nname: demo\n---\n").unwrap();
+
+        assert_eq!(
+            duplicate_private_copies("demo", &lib_skill),
+            vec!["codex".to_string()]
+        );
+    }
+
+    /// 4.6：悬空软链、非法标识、未知 Agent、技能目录缺失都不能 panic，也不能误删。
+    #[cfg(not(windows))]
+    #[test]
+    fn prune_and_merge_survive_dangling_links_and_bad_input() {
+        let home = TempHome::new("edge-cases");
+        let lib_skill = seed_library_demo(&home);
+
+        let codex_root = home.path.join(".codex/skills");
+        fs::create_dir_all(&codex_root).unwrap();
+        // 悬空软链：指向不存在的目录
+        std::os::unix::fs::symlink(home.path.join("gone-target"), codex_root.join("demo")).unwrap();
+
+        // 公共目录还没装 -> prune 直接返回，不碰任何东西
+        let (removed, errors) = prune_duplicate_private_links("demo", &lib_skill);
+        assert_eq!(removed, 0);
+        assert!(errors.is_empty());
+        // 悬空软链：`Path::exists()` 会跟随链接返回 false，必须用 symlink_metadata 判存在
+        assert!(fs::symlink_metadata(codex_root.join("demo")).is_ok());
+
+        // 装到全局后：悬空/外来软链不是本应用装的，仍不清
+        apply_skill_to_shared("demo", &lib_skill, true, SkillInstallMode::Link, false).unwrap();
+        let (removed2, errors2) = prune_duplicate_private_links("demo", &lib_skill);
+        assert_eq!(removed2, 0, "指向别处（含悬空）的软链不归本应用所有");
+        assert!(errors2.is_empty());
+        assert!(fs::symlink_metadata(codex_root.join("demo")).is_ok());
+
+        // 非法标识
+        assert!(
+            apply_skill_to_shared("../evil", &lib_skill, true, SkillInstallMode::Link, false)
+                .is_err()
+        );
+        let res = merge_private_copy_into_shared("../evil".into(), "codex".into()).unwrap();
+        assert!(!res.ok);
+
+        // 未知 Agent
+        let res = merge_private_copy_into_shared("demo".into(), "no-such-agent".into()).unwrap();
+        assert!(!res.ok);
+        assert!(res.message.contains("未知 Agent"), "{}", res.message);
+
+        // 技能库目录不存在
+        let missing = home.path.join(".octopus/skills/nope");
+        assert!(!is_skill_applied_to_shared("nope", &missing));
+        assert!(duplicate_private_copies("nope", &missing).is_empty());
+        let err = apply_skill_to_shared("nope", &missing, true, SkillInstallMode::Link, false)
+            .expect_err("技能目录不存在时应报错");
+        assert!(err.contains("不存在"), "{err}");
+
+        // 公共目录里不该留下任何残留
+        assert!(!shared_skills_root().join("evil").exists());
+        assert!(!shared_skills_root().join("nope").exists());
+    }
+
+    /// 6.1 / 6.2：外部技能只按身份键区分；导入只复制进库，不动公共目录原条目。
+    #[cfg(not(windows))]
+    #[test]
+    fn external_skills_are_listed_and_importable_without_touching_shared() {
+        let home = TempHome::new("external-skills");
+        let lib = home.path.join(".octopus/skills");
+        // 库里已有：local-one
+        let local = lib.join("local-one");
+        fs::create_dir_all(&local).unwrap();
+        fs::write(local.join("SKILL.md"), "---\nname: local-one\n---\n").unwrap();
+
+        // 公共目录：一个库里已有（同名）+ 一个外部技能
+        apply_skill_to_shared("local-one", &local, true, SkillInstallMode::Link, false).unwrap();
+        let external = shared_skills_root().join("outsider");
+        fs::create_dir_all(&external).unwrap();
+        fs::write(
+            external.join("SKILL.md"),
+            "---\nname: outsider\ndescription: from other tool\n---\n",
+        )
+        .unwrap();
+        fs::write(external.join("notes.txt"), "original\n").unwrap();
+
+        // 1) 只列出外部那一个
+        let listed = list_external_shared_skills().unwrap();
+        let ids: Vec<String> = listed.iter().map(|s| s.id.clone()).collect();
+        assert_eq!(
+            ids,
+            vec!["outsider".to_string()],
+            "库里已有的不应算外部技能"
+        );
+        assert_eq!(listed[0].title, "outsider");
+        assert_eq!(listed[0].description, "from other tool");
+
+        // 2) 外部技能不计入任何 Agent 的技能数（库里那条仍然算）
+        assert_eq!(
+            count_agent_skills("codex"),
+            1,
+            "只应计入库里的 local-one，外部技能不计"
+        );
+        let codex_skills: Vec<String> = list_agent_skills("codex")
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(codex_skills, vec!["local-one".to_string()]);
+
+        // 3) 导入：库里多一条，公共目录原条目保持真实目录且内容不变
+        let res = import_external_shared_skill("outsider".to_string(), String::new()).unwrap();
+        assert!(res.ok, "message={}", res.message);
+        assert!(
+            lib.join("outsider").join("SKILL.md").is_file(),
+            "导入后库里应有该技能"
+        );
+        let meta = fs::symlink_metadata(&external).unwrap();
+        assert!(
+            !meta.file_type().is_symlink(),
+            "导入不得把公共目录条目改成软链"
+        );
+        assert_eq!(
+            fs::read_to_string(external.join("notes.txt")).unwrap(),
+            "original\n",
+            "导入不得改动公共目录里的文件"
+        );
+
+        // 4) 导入后不再是外部技能
+        let listed = list_external_shared_skills().unwrap();
+        assert!(listed.is_empty(), "导入后已纳管，不应再出现在外部列表");
+
+        // 5) 非法标识 / 不存在
+        assert!(
+            !import_external_shared_skill("../evil".into(), String::new())
+                .unwrap()
+                .ok
+        );
+        assert!(
+            !import_external_shared_skill("nope".into(), String::new())
+                .unwrap()
+                .ok
+        );
+    }
+
+    /// 6.4：复制型安装位要提示「未跟随更新」，软链安装位不提示。
+    #[cfg(not(windows))]
+    #[test]
+    fn stale_copy_note_flags_only_copy_installations() {
+        let home = TempHome::new("stale-copy");
+        let lib_skill = seed_library_demo(&home);
+
+        // 软链安装 -> 不提示
+        apply_skill_to_shared("demo", &lib_skill, true, SkillInstallMode::Link, false).unwrap();
+        assert!(
+            stale_copy_note("demo", &lib_skill).is_empty(),
+            "软链会自动跟随，不该提示"
+        );
+
+        // 换成复制安装（公共目录那一份）-> 提示里有「公共目录里的真实目录副本」
+        apply_skill_to_shared("demo", &lib_skill, true, SkillInstallMode::Copy, false).unwrap();
+        let note = stale_copy_note("demo", &lib_skill);
+        assert!(note.contains("公共目录"), "note={note}");
+        assert!(note.contains("重新应用"), "note={note}");
+
+        // 再加一个 codex 的复制副本 -> 两段都出现
+        let codex_root = home.path.join(".codex/skills");
+        fs::create_dir_all(&codex_root).unwrap();
+        copy_dir_recursive(&lib_skill, &codex_root.join("demo")).unwrap();
+        let note = stale_copy_note("demo", &lib_skill);
+        assert!(note.contains("1 个 Agent"), "note={note}");
+        assert!(note.contains("公共目录"), "note={note}");
+    }
+
+    /// 6.5：恢复后一致性检查只报「指向技能库却已悬空」的软链。
+    #[cfg(not(windows))]
+    #[test]
+    fn resync_shared_skills_cleans_dangling_and_keeps_foreign_entries() {
+        let home = TempHome::new("resync-rebuild");
+        let lib_skill = seed_library_demo(&home);
+        apply_skill_to_shared("demo", &lib_skill, true, SkillInstallMode::Link, false).unwrap();
+        let root = shared_skills_root();
+
+        // 别人的东西：指向外部的软链（悬空）、以及真实目录，都必须原样保留
+        std::os::unix::fs::symlink(home.path.join("gone"), root.join("outsider")).unwrap();
+        let foreign_dir = root.join("foreign-dir");
+        fs::create_dir_all(&foreign_dir).unwrap();
+        fs::write(
+            foreign_dir.join("SKILL.md"),
+            "---\nname: foreign-dir\n---\n",
+        )
+        .unwrap();
+
+        // 我们装的、库里已经不存在的技能（模拟恢复后库回退）：应被清理
+        let orphan = lib_skill.parent().unwrap().join("orphan");
+        fs::create_dir_all(&orphan).unwrap();
+        fs::write(orphan.join("SKILL.md"), "---\nname: orphan\n---\n").unwrap();
+        apply_skill_to_shared("orphan", &orphan, true, SkillInstallMode::Link, false).unwrap();
+        fs::remove_dir_all(&orphan).unwrap();
+
+        let res = resync_shared_skills().unwrap();
+        assert_eq!(res.removed, vec!["orphan".to_string()]);
+        assert!(res.relinked.is_empty());
+        assert!(res.errors.is_empty());
+        assert!(!root.join("orphan").exists(), "悬空条目应被删除");
+        assert!(
+            root.join("outsider").exists() || fs::symlink_metadata(root.join("outsider")).is_ok(),
+            "外部软链不归本应用，不得删除"
+        );
+        assert!(
+            root.join("foreign-dir/SKILL.md").is_file(),
+            "外部真实目录不得删除"
+        );
+        // 有效的手装条目不受影响
+        let demo = fs::symlink_metadata(root.join("demo")).unwrap();
+        assert!(demo.file_type().is_symlink());
+
+        // 再跑一次：已经一致，什么都不做
+        let again = resync_shared_skills().unwrap();
+        assert!(
+            again.removed.is_empty() && again.relinked.is_empty() && again.errors.is_empty(),
+            "再跑一次应幂等：{again:?}"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn resync_shared_skills_relinks_when_the_library_still_has_the_skill() {
+        let home = TempHome::new("resync-relink");
+        let lib_skill = seed_library_demo(&home);
+        let root = shared_skills_root();
+        fs::create_dir_all(&root).unwrap();
+        // 指向一个已经不存在的位置，但库里确实有同名技能
+        std::os::unix::fs::symlink(
+            home.path.join(".octopus/skills/demo-old"),
+            root.join("demo"),
+        )
+        .unwrap();
+
+        let res = resync_shared_skills().unwrap();
+        assert_eq!(res.relinked, vec!["demo".to_string()]);
+        assert!(res.removed.is_empty());
+        assert_eq!(
+            fs::read_link(root.join("demo")).unwrap(),
+            lib_skill,
+            "应重新链到技能库里的同名技能"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn resync_check_reports_only_dangling_library_links() {
+        let home = TempHome::new("resync-check");
+        let lib_skill = seed_library_demo(&home);
+        apply_skill_to_shared("demo", &lib_skill, true, SkillInstallMode::Link, false).unwrap();
+
+        // 一致：没有需要重建的
+        assert!(shared_skills_needing_resync().unwrap().is_empty());
+
+        // 外部软链（指向别处）悬空：不归本应用，不该报
+        let root = shared_skills_root();
+        std::os::unix::fs::symlink(home.path.join("gone"), root.join("outsider")).unwrap();
+
+        // 本应用装的软链目标消失（模拟恢复后库里没这个技能）：应报
+        fs::remove_dir_all(&lib_skill).unwrap();
+
+        let stale = shared_skills_needing_resync().unwrap();
+        assert_eq!(stale, vec!["demo".to_string()], "只报指向技能库且悬空的");
+    }
+
+    #[cfg(not(windows))]
+    fn write_skill_dir(root: &Path, name: &str) {
+        let dir = root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {name} desc\n---\n# {name}\n"),
+        )
+        .unwrap();
+    }
+
+    /// Windows 实测依据（Windows 10.0.26300，2026-12）：
+    /// `DeleteFileW` 对 junction 返回 ACCESS_DENIED、目录仍在；
+    /// `RemoveDirectoryW` 成功且不连带删除目标内容。
+    /// 本测试守住 `remove_path_entry` 的回退分支。
+    #[cfg(windows)]
+    #[test]
+    fn remove_path_entry_removes_junction_without_touching_target() {
+        let base =
+            std::env::temp_dir().join(format!("octopus-junction-remove-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let target = base.join("target");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("SKILL.md"), "# demo\n").unwrap();
+        let link = base.join("link");
+
+        let out = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .expect("执行 mklink 失败");
+        assert!(
+            out.status.success(),
+            "mklink /J 失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // junction 在 Rust 里 is_dir() 为 false，会走 remove_file 分支
+        assert!(!fs::symlink_metadata(&link).unwrap().file_type().is_dir());
+        remove_path_entry(&link).expect("移除 junction 失败");
+        assert!(!link.exists(), "junction 应已被移除");
+        assert!(
+            target.join("SKILL.md").exists(),
+            "移除链接时不得连带删除目标内容"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn agent_visible_skills_merges_shared_dir_and_dedupes() {
+        let home = TempHome::new("visible-merge");
+        let shared = home.path.join(".agents/skills");
+        let codex = home.path.join(".codex/skills");
+
+        write_skill_dir(&shared, "only-shared");
+        write_skill_dir(&codex, "only-own");
+        write_skill_dir(&shared, "dup");
+        write_skill_dir(&codex, "dup");
+
+        let visible = agent_visible_skills("codex");
+        assert_eq!(
+            visible.len(),
+            3,
+            "keys={:?}",
+            visible.keys().collect::<Vec<_>>()
+        );
+
+        // 只在公共目录：来源是 Shared
+        assert_eq!(visible["only-shared"].location, SkillLocation::Shared);
+        // 只在私有目录：来源是 Own
+        assert_eq!(visible["only-own"].location, SkillLocation::Own);
+        // 两处同名：私有优先，只出现一次
+        assert_eq!(visible["dup"].location, SkillLocation::Own);
+        assert!(visible["dup"].path.starts_with(&codex));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn agent_visible_skills_skips_shared_dir_for_agents_that_do_not_read_it() {
+        let home = TempHome::new("visible-no-shared");
+        let shared = home.path.join(".agents/skills");
+        write_skill_dir(&shared, "shared-only");
+
+        // claude-code / workbuddy 登记为不读公共目录
+        assert!(agent_visible_skills("claude-code").is_empty());
+        assert!(agent_visible_skills("workbuddy").is_empty());
+        // codex 登记为读取
+        assert_eq!(agent_visible_skills("codex").len(), 1);
+
+        // 不支持 Skills 的 Agent 恒为空
+        assert!(agent_visible_skills("claude-desktop").is_empty());
+        assert!(agent_visible_skills("no-such-agent").is_empty());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn count_and_list_agent_skills_share_the_visible_set() {
+        let home = TempHome::new("visible-count-list");
+        let shared = home.path.join(".agents/skills");
+        let codex = home.path.join(".codex/skills");
+        let lib = home.path.join(".octopus/skills");
+        // 公共目录里的技能必须在技能库里有对应条目，否则会被当成「外部技能」剔除
+        write_skill_dir(&lib, "a-shared");
+        write_skill_dir(&lib, "b-dup");
+        write_skill_dir(&shared, "a-shared");
+        write_skill_dir(&shared, "b-dup");
+        write_skill_dir(&codex, "b-dup");
+        write_skill_dir(&codex, "c-own");
+
+        let expected: Vec<String> = agent_visible_skills("codex").into_keys().collect();
+        let listed: Vec<String> = list_agent_skills("codex")
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+
+        assert_eq!(count_agent_skills("codex"), expected.len());
+        assert_eq!(listed, expected, "count/list 的条目集必须一致");
+        assert_eq!(expected, vec!["a-shared", "b-dup", "c-own"]);
+
+        // 详情页要标来源：公共目录与私有目录必须能区分（两处同名取私有那份）
+        let sources: BTreeMap<String, SkillLocation> = list_agent_skills("codex")
+            .into_iter()
+            .map(|s| (s.id, s.source))
+            .collect();
+        assert_eq!(sources["a-shared"], SkillLocation::Shared);
+        assert_eq!(sources["b-dup"], SkillLocation::Own);
+        assert_eq!(sources["c-own"], SkillLocation::Own);
+
+        // DTO 字段要能直接给前端用
+        assert_eq!(
+            serde_json::to_string(&SkillLocation::Shared).unwrap(),
+            "\"shared\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SkillLocation::Own).unwrap(),
+            "\"own\""
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn scan_applied_agents_includes_agents_reading_the_shared_dir() {
+        let home = TempHome::new("visible-applied");
+        let shared = home.path.join(".agents/skills");
+        // 库里有同名条目，才算「本应用纳管的技能」而不是外部技能
+        write_skill_dir(&home.path.join(".octopus/skills"), "shared-only");
+        write_skill_dir(&shared, "shared-only");
+
+        let applied = scan_applied_agents();
+        let agents = applied
+            .get("shared-only")
+            .expect("shared-only 应出现在扫描结果");
+        // 9 个登记为读取公共目录的 Agent 都应认为它已应用
+        assert!(agents.contains("codex"), "agents={agents:?}");
+        assert!(agents.contains("pi"), "agents={agents:?}");
+        assert!(agents.contains("omo"), "agents={agents:?}");
+        // 不读公共目录的两个不应出现
+        assert!(!agents.contains("claude-code"), "agents={agents:?}");
+        assert!(!agents.contains("workbuddy"), "agents={agents:?}");
+        assert_eq!(agents.len(), 9, "agents={agents:?}");
     }
 
     #[cfg(not(windows))]
@@ -5824,15 +8006,13 @@ body
         fs::create_dir_all(lib.join("demo")).unwrap();
         fs::write(lib.join("demo/SKILL.md"), "---\nname: demo\n---\n# demo\n").unwrap();
 
-        // 让 codex 侧的副本无法删除：子目录去掉写权限后 remove_dir_all 会失败。
-        let agent_copy = home.path.join(".codex/skills/demo");
-        fs::create_dir_all(agent_copy.join("blocked")).unwrap();
-        fs::write(agent_copy.join("blocked/file.txt"), "x").unwrap();
-        fs::set_permissions(
-            agent_copy.join("blocked"),
-            fs::Permissions::from_mode(0o555),
-        )
-        .unwrap();
+        // 让 codex 侧的**软链副本**无法删除：父目录去掉写权限后 unlink 会失败。
+        // （真实目录副本已不再尝试删除，所以只能拿软链来制造失败。）
+        let codex_root = home.path.join(".codex/skills");
+        fs::create_dir_all(&codex_root).unwrap();
+        let lib_skill = lib.join("demo");
+        std::os::unix::fs::symlink(&lib_skill, codex_root.join("demo")).unwrap();
+        fs::set_permissions(&codex_root, fs::Permissions::from_mode(0o555)).unwrap();
 
         let res = delete_skill("demo".to_string(), true).unwrap();
         assert!(res.ok, "{}", res.message);
@@ -5846,12 +8026,7 @@ body
         );
 
         // 恢复权限，避免临时 HOME 清理失败。
-        fs::set_permissions(
-            agent_copy.join("blocked"),
-            fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
-        let _ = fs::remove_dir_all(&agent_copy);
+        fs::set_permissions(&codex_root, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     /// D-009：更深层级的技能不会被静默忽略，导入消息必须给出数量。
@@ -5951,6 +8126,8 @@ body
             vec!["claude-desktop".to_string()],
             "new".to_string(),
             SkillInstallMode::Link,
+            false,
+            false,
         )
         .unwrap();
         assert!(!res.ok, "{}", res.message);
@@ -5972,6 +8149,8 @@ body
             vec!["codex".to_string()],
             "new".to_string(),
             SkillInstallMode::Link,
+            false,
+            false,
         )
         .unwrap();
         assert!(ok.ok, "{}", ok.message);
@@ -5999,6 +8178,8 @@ body
             vec!["codex".to_string()],
             BatchApplyMode::Replace,
             SkillInstallMode::Link,
+            false,
+            false,
         )
         .unwrap();
         assert!(applied.ok, "{}", applied.message);
@@ -6009,6 +8190,8 @@ body
             vec![],
             BatchApplyMode::Replace,
             SkillInstallMode::Link,
+            false,
+            false,
         )
         .unwrap();
         assert!(cleared.ok, "{}", cleared.message);

@@ -122,6 +122,15 @@ export interface RestoreBackupResult {
   restoredFiles: number;
   skippedFiles: number;
   warnings: string[];
+  /** 恢复后公共目录与技能库不一致、需要重建的全局技能 id（备份不含 ~/.agents/skills） */
+  staleGlobalSkills?: string[];
+}
+
+/** 「清理并重建全局技能」的结果（文案由界面拼，后端只回数据） */
+export interface SharedResyncResult {
+  removed: string[];
+  relinked: string[];
+  errors: string[];
 }
 
 export interface WebDAVConnectionLite {

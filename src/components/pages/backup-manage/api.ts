@@ -9,6 +9,7 @@ import type {
   BackupUnitNode,
   RemoteBackupItem,
   RestoreBackupResult,
+  SharedResyncResult,
   WebDAVConnectionLite,
 } from "./types";
 
@@ -86,6 +87,12 @@ export async function listRemoteBackups(
       remotePrefix: remotePrefix || undefined,
     },
   }) as Promise<RemoteBackupItem[]>;
+}
+
+/** 让公共目录回到与技能库一致的状态（备份恢复后的一键重建）。 */
+export async function resyncSharedSkills(): Promise<SharedResyncResult> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke("resync_shared_skills") as Promise<SharedResyncResult>;
 }
 
 export async function restoreRemoteBackup(payload: {

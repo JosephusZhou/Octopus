@@ -12,6 +12,7 @@ import {
   listBackupUnits,
   listRemoteBackups,
   listWebDavConnections,
+  resyncSharedSkills,
   restoreRemoteBackup,
   runAutoBackupNow,
   runBackupUpload,
@@ -21,6 +22,7 @@ import {
 } from "./backup-manage/api";
 import type {
   AutoBackupSettings,
+  SharedResyncResult,
   AutoBackupStatus,
   BackupProgressEvent,
   BackupRunResult,
@@ -344,6 +346,9 @@ export default function BackupManage() {
   const [restorePassphraseVisible, setRestorePassphraseVisible] = useState(false);
   const [restoring, setRestoring] = useState(false);
   const [restoreResult, setRestoreResult] = useState<RestoreBackupResult | null>(null);
+  /** 「清理并重建全局技能」的结果（恢复后公共目录与技能库不一致时才有） */
+  const [resyncResult, setResyncResult] = useState<SharedResyncResult | null>(null);
+  const [resyncBusy, setResyncBusy] = useState(false);
 
   const reload = useCallback(async () => {
     setLoading(true);
@@ -730,6 +735,7 @@ export default function BackupManage() {
         passphrase: restorePassphrase.trim() || undefined,
       });
       setRestoreResult(res);
+      setResyncResult(null);
       setStatusMsg(res.message);
     } catch (e) {
       setStatusMsg(`恢复失败：${e instanceof Error ? e.message : String(e ?? "未知错误")}`);
@@ -738,6 +744,29 @@ export default function BackupManage() {
       setRestoring(false);
       setRunning(false);
       setProgress(null);
+    }
+  };
+
+  /** 备份不含 `~/.agents/skills`：恢复后把公共目录清理回与技能库一致的状态。 */
+  const handleResync = async () => {
+    if (resyncBusy) return;
+    setResyncBusy(true);
+    try {
+      const r = await resyncSharedSkills();
+      setResyncResult(r);
+      const parts: string[] = [];
+      if (r.removed.length > 0) parts.push(`清理 ${r.removed.length} 个`);
+      if (r.relinked.length > 0) parts.push(`重新链接 ${r.relinked.length} 个`);
+      if (r.errors.length > 0) parts.push(`${r.errors.length} 个失败`);
+      setStatusMsg(
+        parts.length > 0
+          ? `全局技能重建完成：${parts.join("、")}`
+          : "公共目录与技能库一致，无需重建",
+      );
+    } catch (e) {
+      setStatusMsg(`重建全局技能失败：${e instanceof Error ? e.message : String(e ?? "未知错误")}`);
+    } finally {
+      setResyncBusy(false);
     }
   };
 
@@ -1311,6 +1340,46 @@ export default function BackupManage() {
                         {restoreResult.warnings?.length > 0 && (
                           <div className="backup-unit-warn">
                             {restoreResult.warnings.join("；")}
+                          </div>
+                        )}
+                        {restoreResult.ok && restoreResult.restoredFiles > 0 && (
+                          <div className="backup-unit-warn" style={{ marginTop: 8 }}>
+                            备份不含 <code>~/.agents/skills</code>
+                            ：全局技能不会跟着恢复，需要时请在「Skills」页重新应用到全局（软链安装的会自动跟随技能库内容）。
+                          </div>
+                        )}
+                        {(restoreResult.staleGlobalSkills?.length ?? 0) > 0 && (
+                          <div className="backup-unit-warn" style={{ marginTop: 8 }}>
+                            公共目录里有 {restoreResult.staleGlobalSkills!.length}{" "}
+                            个全局技能指向已不存在的技能库：
+                            {restoreResult.staleGlobalSkills!.join("、")}
+                            {resyncResult ? (
+                              <div style={{ marginTop: 8 }}>
+                                {resyncResult.removed.length > 0 && (
+                                  <div>已清理：{resyncResult.removed.join("、")}</div>
+                                )}
+                                {resyncResult.relinked.length > 0 && (
+                                  <div>已重新链接：{resyncResult.relinked.join("、")}</div>
+                                )}
+                                {resyncResult.errors.map((err) => (
+                                  <div key={err}>{err}</div>
+                                ))}
+                                {resyncResult.errors.length === 0 && (
+                                  <div>公共目录已与技能库一致。</div>
+                                )}
+                              </div>
+                            ) : (
+                              <div style={{ marginTop: 8 }}>
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary"
+                                  onClick={() => void handleResync()}
+                                  disabled={resyncBusy || running}
+                                >
+                                  {resyncBusy ? "重建中…" : "清理并重建全局技能"}
+                                </button>
+                              </div>
+                            )}
                           </div>
                         )}
                       </div>

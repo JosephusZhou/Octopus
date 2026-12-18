@@ -12,6 +12,7 @@ import {
   Plus,
   Radar,
   RefreshCw,
+  RotateCcw,
   Search,
   SquarePen,
   Trash,
@@ -31,6 +32,9 @@ export const IconChevron = ({ open }: { open?: boolean }) => (
 export const IconSearch = () => <Search strokeWidth={1.8} />;
 
 export const IconRefresh = () => <RefreshCw strokeWidth={1.8} />;
+
+/** 重新读盘（技能库 + 公共目录）：与「检查更新」（刷新远端版本）区分开 */
+export const IconReload = () => <RotateCcw strokeWidth={1.8} />;
 
 export const IconClose = () => <X size={16} strokeWidth={2} />;
 

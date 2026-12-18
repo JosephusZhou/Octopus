@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useStatusMessage } from "@/lib/useStatusMessage";
 import { Toast } from "@/components/Toast";
+import { Tooltip } from "@/components/Tooltip";
 import { useOverlayDismiss } from "../ui";
 import { getAgentIcon } from "../agent-icons";
 import { SourceFilterChips, buildSourceOptions, sourceKeyOf } from "./skills/controls";
@@ -50,6 +51,8 @@ export default function ProjectConfig() {
   const [skillOptions, setSkillOptions] = useState<SkillOption[]>([]);
   const [selectedSkills, setSelectedSkills] = useState<Set<string>>(new Set());
   const [skillMode, setSkillMode] = useState<SkillInstallMode>("link");
+  /** 技能全局：不管勾了哪些 Agent，都给所有「本机已安装 + 自建 skills 目录」的 Agent 建链 */
+  const [skillsGlobal, setSkillsGlobal] = useState(false);
   const [mcpDialogOpen, setMcpDialogOpen] = useState(false);
   const [mcpTypeFilter, setMcpTypeFilter] = useState<string>("all");
   const [mcpSearch, setMcpSearch] = useState("");
@@ -222,6 +225,7 @@ export default function ProjectConfig() {
     agents: Array.from(selected).map((name) => ({ name })),
     skillIds: Array.from(selectedSkills),
     mcpServers: mcpOptions.filter((m) => selectedMcps.has(m.title)),
+    skillsGlobal,
   });
 
   const doInit = async (overwrite: boolean) => {
@@ -229,7 +233,7 @@ export default function ProjectConfig() {
     setBusy(true);
     setStatusMsg("初始化中…");
     try {
-      const { agents, skillIds, mcpServers } = buildRequest();
+      const { agents, skillIds, mcpServers, skillsGlobal: globalSkills } = buildRequest();
       const result = await invokeInitProjectConfig(
         targetDir,
         agents,
@@ -238,6 +242,7 @@ export default function ProjectConfig() {
         mcpServers,
         skillIds,
         skillMode,
+        globalSkills,
       );
       setInitResult(result);
       setCheckResult(null);
@@ -264,8 +269,14 @@ export default function ProjectConfig() {
     setStatusMsg("检查中…");
     setInitResult(null);
     try {
-      const { agents, skillIds, mcpServers } = buildRequest();
-      const result = await invokeCheckProjectConfig(targetDir, agents, mode, skillIds);
+      const { agents, skillIds, mcpServers, skillsGlobal: globalSkills } = buildRequest();
+      const result = await invokeCheckProjectConfig(
+        targetDir,
+        agents,
+        mode,
+        skillIds,
+        globalSkills,
+      );
       setCheckResult(result);
       if (result.existing.length > 0) {
         setConfirmOpen(true);
@@ -283,6 +294,7 @@ export default function ProjectConfig() {
         mcpServers,
         skillIds,
         skillMode,
+        globalSkills,
       );
       setInitResult(init);
       setCheckResult(null);
@@ -473,6 +485,26 @@ export default function ProjectConfig() {
                 : "未选择。勾选的 Skills 将安装到项目 .agents/skills 目录，所选多个 Agent 均可共享使用。"}
           </span>
         </div>
+
+        {/* 技能全局 */}
+        {selectedSkills.size > 0 && (
+          <div className="form-group">
+            <label className="ui-check proj-global-check">
+              <input
+                type="checkbox"
+                className="ui-check-input"
+                checked={skillsGlobal}
+                onChange={(e) => setSkillsGlobal(e.target.checked)}
+                disabled={busy}
+              />
+              <span>技能全局</span>
+            </label>
+            <span className="proj-mode-option-desc">
+              技能始终写入 <code>.agents/skills</code>；勾选后不论上面选了哪些 Agent，
+              都会给所有「本机已安装且自建 skills 目录」的 Agent（Claude Code / WorkBuddy）建链。
+            </span>
+          </div>
+        )}
 
         {/* Skills 安装方式 */}
         {selectedSkills.size > 0 && (
@@ -801,6 +833,16 @@ export default function ProjectConfig() {
                                         <span className="skill-tag skill-tag-custom">
                                           {skill.tag.trim()}
                                         </span>
+                                      ) : null}
+                                      {skill.globalApplied ? (
+                                        <Tooltip
+                                          content="该技能已在全局目录生效；勾选会在项目里再产生一份同名副本"
+                                          placement="bottom"
+                                        >
+                                          <span className="skill-tag skill-tag-global">
+                                            已在全局生效
+                                          </span>
+                                        </Tooltip>
                                       ) : null}
                                     </div>
                                   </div>

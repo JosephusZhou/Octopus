@@ -1016,8 +1016,7 @@ pub fn symlink_any(source: &Path, dest: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         if source.is_dir() {
-            std::os::windows::fs::symlink_dir(source, dest)
-                .map_err(|e| format!("创建目录软链接失败: {e}"))
+            symlink_dir(source, dest)
         } else {
             std::os::windows::fs::symlink_file(source, dest)
                 .map_err(|e| format!("创建文件软链接失败: {e}"))
@@ -1032,7 +1031,10 @@ pub fn symlink_any(source: &Path, dest: &Path) -> Result<(), String> {
 
 /// Create a **directory** symlink. `source` is stored as-is (absolute or relative);
 /// this never probes `source.is_dir()` against the process CWD.
-/// On Windows requires privilege / Developer Mode.
+///
+/// On Windows this falls back to a directory **junction** when the symbol-link call
+/// fails (no Developer Mode / no elevation). See [`junction_dir`] for why that is safe
+/// here and what it does not support.
 pub fn symlink_dir(source: &Path, dest: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
@@ -1040,14 +1042,140 @@ pub fn symlink_dir(source: &Path, dest: &Path) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        std::os::windows::fs::symlink_dir(source, dest)
-            .map_err(|e| format!("创建目录软链接失败: {e}"))
+        match std::os::windows::fs::symlink_dir(source, dest) {
+            Ok(()) => Ok(()),
+            Err(link_err) => junction_dir(source, dest).map_err(|junction_err| {
+                format!("创建目录软链接失败: {link_err}；junction 回退也失败: {junction_err}")
+            }),
+        }
     }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = (source, dest);
         Err("当前平台不支持软链接".into())
     }
+}
+
+/// Create a directory **junction** (`IO_REPARSE_TAG_MOUNT_POINT`).
+///
+/// Windows 上普通用户没有开发者模式时 `symlink_dir` 会失败，junction 不需要任何权限，
+/// 因此作为回退路径。限制：目标必须是本地已存在的目录（不支持网络路径 / 文件），
+/// 正好覆盖 `~/.agents/skills/<id>` → `~/.octopus/skills/<id>` 这类同盘目录场景。
+///
+/// 已实测（Windows 10.0.26300，2026-12）：junction 在 Rust 里 `is_symlink()` 为 `true`、
+/// `read_link()` 能读出目标、`file_type().is_dir()` 为 `false`；`remove_file` 删不掉它
+/// （`DeleteFileW` 返回 ACCESS_DENIED），必须走 `remove_dir`（`RemoveDirectoryW`）。
+/// 因此上层「是不是指向技能库的链接」判定无需为 junction 单开分支。
+#[cfg(windows)]
+pub fn junction_dir(source: &Path, dest: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    // IO_REPARSE_TAG_MOUNT_POINT（winnt.h）。自己写常量是为了少开一个 feature。
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+
+    // junction 不解析相对路径，目标必须先规范化成绝对路径。
+    let target =
+        std::fs::canonicalize(source).map_err(|e| format!("解析 junction 目标失败: {e}"))?;
+    if !target.is_dir() {
+        return Err("junction 目标必须是已存在的目录".into());
+    }
+
+    // 闭包而不是内部 fn：内部 fn 不继承外层 `use OsStrExt` 的 trait 导入。
+    let wide = |p: &Path| -> Vec<u16> {
+        p.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    // 先建一个空目录，再把该目录本身改成 reparse point。
+    if let Err(e) = std::fs::create_dir(dest) {
+        return Err(format!("创建 junction 占位目录失败: {e}"));
+    }
+
+    // SubstituteName 用 NT 形式 `\??\C:\path`，PrintName 用普通路径。
+    let subst: Vec<u16> = {
+        let mut v: Vec<u16> = "\\??\\".encode_utf16().collect();
+        v.extend(target.as_os_str().encode_wide());
+        v
+    };
+    let print: Vec<u16> = target.as_os_str().encode_wide().collect();
+
+    let subst_bytes = subst.len() * 2;
+    let print_bytes = print.len() * 2;
+    let path_buffer = subst_bytes + 2 + print_bytes + 2;
+    let reparse_data_len = 8 + path_buffer; // MOUNT_POINT_REPARSE_BUFFER 头 + PathBuffer
+    let total = 8 + reparse_data_len; // REPARSE_DATA_BUFFER 头 + 数据
+    if reparse_data_len > u16::MAX as usize {
+        let _ = std::fs::remove_dir(dest);
+        return Err("junction 路径过长".into());
+    }
+
+    let mut buf = vec![0u8; total];
+    buf[0..4].copy_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+    buf[4..6].copy_from_slice(&(reparse_data_len as u16).to_le_bytes());
+    // buf[6..8]: Reserved
+    buf[8..10].copy_from_slice(&0u16.to_le_bytes()); // SubstituteNameOffset
+    buf[10..12].copy_from_slice(&(subst_bytes as u16).to_le_bytes()); // SubstituteNameLength
+    buf[12..14].copy_from_slice(&((subst_bytes + 2) as u16).to_le_bytes()); // PrintNameOffset
+    buf[14..16].copy_from_slice(&(print_bytes as u16).to_le_bytes()); // PrintNameLength
+
+    let mut off = 16usize;
+    for w in &subst {
+        buf[off..off + 2].copy_from_slice(&w.to_le_bytes());
+        off += 2;
+    }
+    off += 2; // SubstituteName 的 NUL 终止符
+    for w in &print {
+        buf[off..off + 2].copy_from_slice(&w.to_le_bytes());
+        off += 2;
+    }
+
+    let dest_w = wide(dest);
+    let handle = unsafe {
+        CreateFileW(
+            dest_w.as_ptr(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        let e = std::io::Error::last_os_error();
+        let _ = std::fs::remove_dir(dest);
+        return Err(format!("打开 junction 占位目录失败: {e}"));
+    }
+
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_SET_REPARSE_POINT,
+            buf.as_ptr().cast(),
+            total as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    unsafe { CloseHandle(handle) };
+
+    if ok == 0 {
+        let e = std::io::Error::last_os_error();
+        let _ = std::fs::remove_dir(dest);
+        return Err(format!("设置 junction 重解析点失败: {e}"));
+    }
+    Ok(())
 }
 
 /// Recursive directory copy (files + dirs only; skips symlink entries).
@@ -1346,6 +1474,55 @@ pub fn windows_env_path(var: &str, relative: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 验证 junction 回退的实际行为（Windows only）：
+    /// - `is_symlink() == true`、`read_link()` 可读、`file_type().is_dir() == false`
+    /// - `remove_file` 失败（DeleteFileW 对 junction 返回 ACCESS_DENIED）
+    /// - `remove_dir` 成功且不连带删除目标内容
+    ///
+    /// 依据的实测环境：Windows 10.0.26300，2026-12。
+    #[cfg(windows)]
+    #[test]
+    fn junction_dir_roundtrip_is_visible_as_symlink() {
+        let base =
+            std::env::temp_dir().join(format!("octopus-junction-create-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let target = base.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("SKILL.md"), "# demo\n").unwrap();
+        let link = base.join("link");
+
+        junction_dir(&target, &link).expect("创建 junction 失败");
+
+        let meta = std::fs::symlink_metadata(&link).unwrap();
+        assert!(meta.file_type().is_symlink(), "junction 应被识别为 symlink");
+        assert!(
+            !meta.file_type().is_dir(),
+            "junction 的 is_dir() 应为 false，才会走 remove_file 分支"
+        );
+
+        let resolved = std::fs::read_link(&link).expect("read_link 应能读出 junction 目标");
+        assert_eq!(
+            std::fs::canonicalize(&resolved).unwrap(),
+            std::fs::canonicalize(&target).unwrap(),
+            "read_link 的目标必须等于源目录"
+        );
+        // 通过链接能读到目标内容
+        assert!(link.join("SKILL.md").exists());
+
+        assert!(
+            std::fs::remove_file(&link).is_err(),
+            "remove_file 对 junction 应失败（这正是回退存在的原因）"
+        );
+        std::fs::remove_dir(&link).expect("remove_dir 应能删除 junction");
+        assert!(!link.exists(), "junction 应已被移除");
+        assert!(
+            target.join("SKILL.md").exists(),
+            "删除链接时不得连带删除目标内容"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn expand_home_tilde() {
