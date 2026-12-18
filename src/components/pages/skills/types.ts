@@ -124,8 +124,8 @@ export interface SkillApplyResult {
   unlinked: number;
   message: string;
   errors: string[];
-  /** 公共目录已有非本应用安装的同名条目时返回；此时本次调用没有写盘 */
-  pendingConflict: SharedConflict | null;
+  /** 公共目录 / Agent 私有目录已有非本应用安装的同名条目时返回；此时本次调用没有写盘 */
+  pendingConflicts: SharedConflict[];
 }
 
 /** 公共目录里不属于技能库的技能（只读展示，可逐条导入） */
@@ -137,8 +137,13 @@ export interface ExternalSharedSkill {
   path: string;
 }
 
-/** 公共目录里一个已存在条目的形态 */
-export type SharedEntryKind = "missing" | "managedLink" | "foreignLink" | "realEntry";
+/**
+ * 公共目录 / 私有目录里一个已存在条目的形态。
+ *
+ * `ownedCopy` 是「本应用用完整复制装的目录」（带所有权标记），它永远不会出现在
+ * `SharedConflict` 里——自己的副本不构成冲突；列出来只是让类型与后端契约完整对齐。
+ */
+export type SharedEntryKind = "missing" | "managedLink" | "foreignLink" | "realEntry" | "ownedCopy";
 
 export interface SharedConflict {
   id: string;
@@ -147,6 +152,10 @@ export interface SharedConflict {
   path: string;
   /** 真实目录里的直接条目数（软链为 0） */
   fileCount: number;
+  /** 冲突出现在某个 Agent 的私有 skills 目录时，是该 Agent 的注册名；公共目录为 undefined */
+  agent?: string;
+  /** 同上，Agent 展示名，供界面直接显示 */
+  agentDisplay?: string;
 }
 
 // 与后端 agent_skills_targets 中 supported=false 对齐：这些 Agent 无标准全局 Skills 目录

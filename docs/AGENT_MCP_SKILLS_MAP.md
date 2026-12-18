@@ -144,6 +144,39 @@
 | `omo` | `~/.omo/agent/skills` | ✅ | ✅ |
 | `minimax-code` | `~/.minimax/skills`（`SKILL.md` 必须是普通文件，目录可软链） | ✅ | ✅ |
 
+**可见性口径（私有根同样要过技能库归属校验）**：专用根不是本应用独占，其它工具会直接往
+`~/.claude/skills`、`~/.workbuddy/skills` 这类目录写条目（uni-memory、openspec、pua 都这么装）。
+因此 Agent 详情页、`skillCount` 和 `appliedAgents` 只认「能在 `~/.octopus/skills` 里认领」的条目
+（目录名或 `SKILL.md` 的 frontmatter `name` 命中）。认领不到的一律算外部技能：不计入列表和计数，
+详情页只用一行「另有 N 个外部技能未纳入管理」提示；公共目录那部分的外部技能仍由 Skills 页
+「外部技能」统一入口展示（`list_external_shared_skills`）。
+
+**安装冲突口径（公共目录与私有根一致）**：把技能装进公共目录或 Agent 私有根之前，先看目标位置
+的形态（`entry_kind_at`）：`Missing` / `ManagedLink`（本应用装的软链）/ `OwnedCopy`（本应用用
+完整复制装出来、带所有权标记的目录）直接写；`RealEntry` / `ForeignLink` 属于本应用不知道的条目，
+必须先挂起等用户确认，确认后旧内容移到 `~/.octopus/skills-conflict-backup/` 再安装。未确认时整次
+操作不写任何盘（公共目录与私有根两处都不写），冲突载荷 `SharedConflict` 用 `agent` /
+`agentDisplay` 标明落在哪个 Agent。
+
+**复制安装的所有权标记**：完整复制装出来的条目是真实目录，形态上与「别的工具装的真实目录」
+无法区分，因此复制安装成功后在条目里落一份只读标记 `.octopus-install.json`
+（`{"source": "<技能库技能目录绝对路径>", "mode": "copy"}`）。`entry_kind_at` 只在「标记存在且
+`source` 指向当前技能库目录」时才认成 `OwnedCopy`；标记缺失、读不懂、来源对不上（技能库改名 /
+移动）一律退回 `RealEntry` 并照常询问用户。标记文件以 `.` 开头，不参与 `hash_skill_dir`，不影响
+更新检测。
+
+**删除口径与写入一致**：解除应用（`sync_skill_installations` 的移除分支）与批量「覆盖应用」
+不勾全局时的公共目录删除，都只删 `ManagedLink` / `OwnedCopy`。`RealEntry` / `ForeignLink` 一律
+跳过、不删，并在结果 message / errors 里逐条写明「哪个 Agent、哪个路径、为什么跳过」，避免
+「装要问、删不问」。`remove_skill_agent_copies`（删除库技能时清理副本）同样只删软链。
+
+**写入根必须与冲突预检查同源**：两者都取 `writable_root`（`roots.first()`）；多根 Agent 的
+第二个根不写也不报冲突。
+
+**禁止穿透软链写库**：若某个写入根（或 `~/.agents/skills`）本身就是指向 `~/.octopus/skills` 的
+软链，`<root>/<id>` 就是库技能目录本体，写入会把库技能 rename 进备份区。`root_aliases_library`
+判定到这种布局时直接跳过并报错，装和删都不执行。
+
 ### 3.4 写策略（已实现于 `mcp_config.rs`）
 
 | 行为 | 说明 |

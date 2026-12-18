@@ -209,6 +209,8 @@ struct AgentDetail {
     skills_supported: bool,
     mcps: Vec<AgentMcpInfo>,
     skills: Vec<skills::AgentSkillInfo>,
+    /// 私有 skills 目录里存在、但不属于本应用技能库的外部技能（只给「另有 N 个」提示）。
+    external_skills: Vec<skills::AgentExternalSkill>,
 }
 
 #[tauri::command]
@@ -263,10 +265,10 @@ async fn get_agent_detail(name: String) -> Result<AgentDetail, String> {
             Vec::new()
         };
 
-        let skills = if skills_supported {
-            skills::list_agent_skills(&name)
+        let (skills, external_skills) = if skills_supported {
+            skills::agent_detail_skills(&name)
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
 
         AgentDetail {
@@ -284,6 +286,7 @@ async fn get_agent_detail(name: String) -> Result<AgentDetail, String> {
             skills_supported,
             mcps,
             skills,
+            external_skills,
         }
     })
     .await

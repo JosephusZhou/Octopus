@@ -982,9 +982,9 @@ export default function SkillsManage() {
         confirmed,
       );
       setStatusMsg(res.message);
-      if (res.pendingConflict) {
+      if (res.pendingConflicts && res.pendingConflicts.length > 0) {
         setPendingConflict({
-          conflicts: [res.pendingConflict],
+          conflicts: res.pendingConflicts,
           retry: () => submitApply(payload, true),
         });
         return;
@@ -3207,11 +3207,11 @@ export default function SkillsManage() {
         </div>
       </div>
 
-      {/* ===== 公共目录同名冲突确认弹窗 ===== */}
+      {/* ===== 同名冲突确认弹窗（公共目录 / Agent 私有目录） ===== */}
       <div className={`modal-overlay ${pendingConflict ? "visible" : ""}`}>
         <div className="modal skill-edit-modal skill-conflict-modal">
           <div className="modal-header">
-            <h2 className="modal-title">公共目录已有同名技能，提交已暂停</h2>
+            <h2 className="modal-title">已有同名技能，提交已暂停</h2>
             <button
               className="modal-close"
               onClick={() => !isConfirmingConflict && setPendingConflict(null)}
@@ -3224,15 +3224,21 @@ export default function SkillsManage() {
           <div className="modal-body">
             {pendingConflict && (
               <>
-                <p className="skill-add-hint">以下条目在公共目录已存在，且不是本应用安装的：</p>
+                <p className="skill-add-hint">以下同名条目已经存在，且不是本应用安装的：</p>
                 <ul className="skill-conflict-list">
                   {pendingConflict.conflicts.map((conflict) => (
-                    <li key={conflict.id} className="skill-conflict-item">
+                    <li
+                      key={`${conflict.agent ?? "shared"}-${conflict.id}`}
+                      className="skill-conflict-item"
+                    >
                       <code>{conflict.id}</code>
                       <span className="skill-conflict-kind">
+                        {conflict.agentDisplay ? `${conflict.agentDisplay} 私有目录` : "公共目录"}｜
                         {conflict.kind === "realEntry"
                           ? `真实目录（${conflict.fileCount} 项）`
-                          : "软链接，指向别处"}
+                          : conflict.kind === "ownedCopy"
+                            ? `本应用安装的副本（${conflict.fileCount} 项）`
+                            : "软链接，指向别处"}
                       </span>
                       <span className="skill-conflict-path">{conflict.path}</span>
                     </li>
@@ -3240,7 +3246,7 @@ export default function SkillsManage() {
                 </ul>
                 <p className="skill-add-hint">
                   点「备份并替换」会把旧内容移到 <code>~/.octopus/skills-conflict-backup/</code>{" "}
-                  下的独立目录，再把技能库版本装进公共目录。
+                  下的独立目录，再把技能库版本装进去。
                 </p>
                 <p className="skill-add-hint skill-conflict-warning">
                   点「取消」则这次操作什么都不写：对 Agent 的勾选、安装方式、标签改动也一并作废。

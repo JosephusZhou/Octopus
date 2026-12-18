@@ -2318,6 +2318,31 @@ a[href]:focus-visible {
   font-family: "SF Mono", "Menlo", "Monaco", "Consolas", monospace;
   opacity: 0.8;
 }
+/* 私有目录里不属于技能库的外部技能：只提示不纳管，用低强调的折叠区表达 */
+.agent-detail-external {
+  margin-top: 10px;
+  font-size: var(--text-xs);
+  color: var(--seed-muted);
+}
+.agent-detail-external > summary {
+  cursor: pointer;
+  user-select: none;
+  padding: 2px 0;
+}
+.agent-detail-external > summary:hover {
+  color: var(--seed-fg);
+}
+.agent-detail-external-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.agent-detail-external-note {
+  margin-top: 8px;
+  line-height: 1.6;
+  opacity: 0.9;
+}
 
 /* Sniffing skeleton */
 .agent-card.sniffing-card {

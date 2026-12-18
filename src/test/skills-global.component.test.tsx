@@ -33,7 +33,7 @@ const OK_APPLY_RESULT = {
   unlinked: 1,
   message: "ok",
   errors: [] as string[],
-  pendingConflict: null,
+  pendingConflicts: [],
 };
 
 /** 只实现本测试需要的 command；其余返回 null，让页面自己兜底。 */
@@ -87,6 +87,17 @@ const CONFLICT = {
   kind: "realEntry",
   path: "~/.agents/skills/demo",
   fileCount: 3,
+};
+
+/** 冲突发生在某个 Agent 自己的 skills 目录（不是公共目录）。 */
+const PRIVATE_CONFLICT = {
+  id: "demo",
+  title: "Demo Skill",
+  kind: "realEntry",
+  path: "~/.workbuddy/skills/demo",
+  fileCount: 2,
+  agent: "workbuddy",
+  agentDisplay: "WorkBuddy",
 };
 
 async function openApplyDialog(container: HTMLElement) {
@@ -264,7 +275,7 @@ describe("SkillsManage 全局目标", () => {
         unlinked: 0,
         message: "需要确认",
         errors: [],
-        pendingConflict: CONFLICT,
+        pendingConflicts: [CONFLICT],
       };
     });
     const { container } = render(
@@ -294,6 +305,46 @@ describe("SkillsManage 全局目标", () => {
     expect(calls, "取消后不得再发起请求").toHaveLength(1);
   });
 
+  it("私有目录同名冲突时弹窗标出是哪个 Agent 的目录", async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    installHandlers(skillRecord(), (payload) => {
+      calls.push(payload);
+      if (!payload.confirmed) {
+        return {
+          ok: false,
+          skill: null,
+          linked: 0,
+          unlinked: 0,
+          message: "需要确认",
+          errors: [],
+          pendingConflicts: [PRIVATE_CONFLICT],
+        };
+      }
+      return OK_APPLY_RESULT;
+    });
+    const { container } = render(
+      <StrictMode>
+        <SkillsManage />
+      </StrictMode>,
+    );
+    const { codexButton, dialog } = await openApplyDialog(container);
+
+    await act(async () => {
+      fireEvent.click(codexButton);
+    });
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: /保存并同步/ }));
+    });
+
+    await waitFor(() => expect(document.querySelector(".skill-conflict-modal")).toBeTruthy());
+    const conflictModal = document.querySelector(".skill-conflict-modal") as HTMLElement;
+    // 必须能看出冲突落在哪个 Agent 的私有目录，否则用户不知道点确认会覆盖哪里
+    expect(within(conflictModal).getByText(/WorkBuddy 私有目录/)).toBeTruthy();
+    expect(within(conflictModal).getByText(/真实目录（2 项）/)).toBeTruthy();
+    expect(calls).toHaveLength(1);
+    expect(calls[0].confirmed).toBe(false);
+  });
+
   it("确认覆盖后带 confirmed=true 重试", async () => {
     const calls: Array<Record<string, unknown>> = [];
     installHandlers(skillRecord(), (payload) => {
@@ -306,7 +357,7 @@ describe("SkillsManage 全局目标", () => {
           unlinked: 0,
           message: "需要确认",
           errors: [],
-          pendingConflict: CONFLICT,
+          pendingConflicts: [CONFLICT],
         };
       }
       return OK_APPLY_RESULT;

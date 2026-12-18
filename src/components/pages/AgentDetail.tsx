@@ -46,7 +46,19 @@ interface AgentDetailData {
   skillsSupported: boolean;
   mcps: AgentMcpInfo[];
   skills: AgentSkillInfo[];
+  /** 私有目录里存在、但不属于本应用技能库的外部技能（只做提示，不纳管） */
+  externalSkills?: AgentExternalSkill[];
 }
+
+interface AgentExternalSkill {
+  id: string;
+  title: string;
+}
+
+// 「外部技能」只扫公共目录，这些条目在私有目录里找不到导入入口，文案必须指向真正能用的入口：
+// Skills 页 →「添加 Skill」→「本地导入」，选该技能目录。
+const EXTERNAL_SKILLS_NOTE =
+  "这些技能装在该 Agent 的私有目录里，但不属于本应用技能库，因此不参与应用的安装与卸载。要纳管请到「Skills」页点「添加 Skill」→「本地导入」，选中该技能目录导入。";
 
 interface AgentOpenResult {
   ok: boolean;
@@ -172,6 +184,7 @@ export default function AgentDetail({
   const configDir = detail?.configDir ?? configDirs[0] ?? null;
   const mcps = detail?.mcps ?? [];
   const skills = detail?.skills ?? [];
+  const externalSkills = detail?.externalSkills ?? [];
   const busy = busyKey !== null;
 
   return (
@@ -405,6 +418,19 @@ export default function AgentDetail({
                       </div>
                     ))}
                   </div>
+                )}
+                {externalSkills.length > 0 && (
+                  <details className="agent-detail-external">
+                    <summary>另有 {externalSkills.length} 个外部技能未纳入管理</summary>
+                    <div className="agent-detail-external-list">
+                      {externalSkills.map((skill) => (
+                        <span key={skill.id} className="agent-detail-tag" title={skill.id}>
+                          {skill.title}
+                        </span>
+                      ))}
+                    </div>
+                    <div className="agent-detail-external-note">{EXTERNAL_SKILLS_NOTE}</div>
+                  </details>
                 )}
               </section>
             )}
