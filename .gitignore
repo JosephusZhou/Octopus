@@ -91,3 +91,6 @@ __pycache__/
 
 # Sync script atomic-write sidecar (e.g. sync/cli_proxy_api_sync_state.json.new)
 *.json.new
+
+# uni-openspec-workflow 过程产物（审查/修复报告等，不进仓库）
+.uni-workflow/
