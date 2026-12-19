@@ -40,6 +40,10 @@ pub struct ClaudeEnvironment {
     pub has_settings: bool,
     pub has_skills: bool,
     pub skill_count: u32,
+    /// 已安装插件数：安装记录里出现的标识，按标识去重、排除 @builtin。
+    pub plugin_count: u32,
+    /// 已启用插件数：设置文件里启用、且属于已安装集合的标识数。
+    pub enabled_plugin_count: u32,
     /// default | in_sync | out_of_sync | missing
     pub skills_sync_status: String,
     pub has_agents: bool,
@@ -528,6 +532,7 @@ fn row_to_public(row: ClaudeEnvironmentRow) -> ClaudeEnvironment {
         Vec::new()
     };
     let (skills_sync_status, skill_count) = skills_status_for_row(&row, dir_exists);
+    let (plugin_count, enabled_plugin_count) = crate::claude_plugins::plugin_counts(&path);
     let (base_url, api_key_plain, model, tiers) = if dir_exists {
         read_settings_env(&path)
     } else {
@@ -568,6 +573,8 @@ fn row_to_public(row: ClaudeEnvironmentRow) -> ClaudeEnvironment {
         has_settings,
         has_skills,
         skill_count,
+        plugin_count,
+        enabled_plugin_count,
         skills_sync_status,
         has_agents,
         mcp_sync_status: status,
@@ -863,9 +870,10 @@ fn copy_other_data(src: &Path, dst: &Path, symlink_mode: bool) -> Result<(), Str
         let entry = entry.map_err(|e| format!("读取目录项失败: {}", e))?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
+        // plugins 也排除：插件目录不共享也不复制，新环境通过同步能力自己装一份。
         if matches!(
             name.as_ref(),
-            "settings.json" | "CLAUDE.md" | "skills" | "agents" | ".claude.json"
+            "settings.json" | "CLAUDE.md" | "skills" | "agents" | ".claude.json" | "plugins"
         ) {
             continue;
         }
@@ -3604,6 +3612,85 @@ mod tests {
         assert_eq!(
             crate::config_sync_io::read_to_string(links.join("session.json")).unwrap(),
             "session"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn row_to_public_reports_plugin_counts() {
+        let base = std::env::temp_dir().join(format!(
+            "agentbuddy-claude-env-plugin-counts-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let env = base.join("env");
+        let cache = env.join("plugins/cache");
+        fs::create_dir_all(cache.join("alpha@m1")).unwrap();
+        fs::create_dir_all(cache.join("beta@m1")).unwrap();
+        fs::write(
+            env.join("plugins/installed_plugins.json"),
+            format!(
+                r#"{{"version":2,"plugins":{{"alpha@m1":[{{"scope":"user","installPath":"{}","version":"1.0.0"}}],"beta@m1":[{{"scope":"user","installPath":"{}","version":"2.0.0"}}],"helper@builtin":[{{"scope":"user","installPath":"{}","version":"0.0.1"}}]}}}}"#,
+                cache.join("alpha@m1").display(),
+                cache.join("beta@m1").display(),
+                cache.join("helper@builtin").display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            env.join("settings.json"),
+            r#"{"enabledPlugins":{"alpha@m1":true,"helper@builtin":true}}"#,
+        )
+        .unwrap();
+
+        let row = ClaudeEnvironmentRow {
+            id: DEFAULT_ENV_ID.into(),
+            name: "default".into(),
+            slug: "default".into(),
+            config_dir: format!("{}", env.display()),
+            alias_name: "claude".into(),
+            is_default: true,
+            source: "managed".into(),
+            notes: String::new(),
+            alias_installed: false,
+            provider_id: String::new(),
+            created_at: 0,
+            updated_at: 0,
+        };
+        let public = row_to_public(row);
+        assert_eq!(public.plugin_count, 2);
+        assert_eq!(public.enabled_plugin_count, 1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_other_data_does_not_link_plugins() {
+        let base = std::env::temp_dir().join(format!(
+            "agentbuddy-claude-copy-plugins-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let source = base.join("source");
+        let links = base.join("links");
+        fs::create_dir_all(source.join("plugins/cache/alpha@m1")).unwrap();
+        fs::write(source.join("plugins/cache/alpha@m1/SENTINEL"), "sentinel").unwrap();
+        fs::write(source.join("session.json"), "session").unwrap();
+        fs::create_dir_all(&links).unwrap();
+
+        copy_other_data(&source, &links, true).unwrap();
+
+        assert!(fs::symlink_metadata(links.join("plugins")).is_err());
+        assert!(!links.join("plugins").exists());
+        assert!(fs::symlink_metadata(links.join("session.json"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            fs::read(source.join("plugins/cache/alpha@m1/SENTINEL")).unwrap(),
+            b"sentinel"
         );
 
         let _ = fs::remove_dir_all(&base);

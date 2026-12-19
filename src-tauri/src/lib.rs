@@ -10,6 +10,7 @@ mod ai_provider;
 mod backup;
 mod backup_schedule;
 mod claude_env;
+mod claude_plugins;
 mod codex_env;
 mod config;
 mod config_sync_io;
@@ -992,6 +993,25 @@ async fn get_claude_env_mcp_status() -> Result<claude_env::ClaudeEnvMcpStatusRes
     tauri::async_runtime::spawn_blocking(claude_env::get_mcp_sync_status)
         .await
         .map_err(|e| format!("读取 MCP 同步状态任务失败: {}", e))?
+}
+
+#[tauri::command]
+async fn list_claude_env_plugins(
+    id: String,
+) -> Result<claude_plugins::ClaudeEnvPluginsResult, String> {
+    tauri::async_runtime::spawn_blocking(move || claude_plugins::list_plugins_for_env(id))
+        .await
+        .map_err(|e| format!("读取 Claude 环境插件任务失败: {e}"))?
+}
+
+/// 把主环境的插件同步到某个自定义环境（默认环境直接拒绝）。同步只走官方安装命令。
+#[tauri::command]
+async fn sync_claude_env_plugins(
+    id: String,
+) -> Result<claude_plugins::ClaudeEnvPluginSyncResult, String> {
+    tauri::async_runtime::spawn_blocking(move || claude_plugins::sync_plugins_for_env(id))
+        .await
+        .map_err(|e| format!("同步 Claude 环境插件任务失败: {e}"))?
 }
 
 /// 远端拉取模型列表。仅服务于"临时配置"路径：Claude 环境 / Codex 环境 / OpenCode 配置、
@@ -2341,6 +2361,8 @@ pub fn run() {
             sync_claude_env_skills,
             sync_all_claude_env_mcp,
             get_claude_env_mcp_status,
+            list_claude_env_plugins,
+            sync_claude_env_plugins,
             fetch_claude_env_remote_models,
             list_codex_environments,
             sniff_codex_environments,

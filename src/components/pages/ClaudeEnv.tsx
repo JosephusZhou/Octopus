@@ -11,6 +11,9 @@ import type {
   ClaudeEnvironment,
   ClaudeEnvCandidate,
   ClaudeEnvShellStatus,
+  ClaudeEnvPlugin,
+  ClaudeEnvPluginSyncResult,
+  ClaudeEnvPluginSyncStatus,
 } from "./claude-env/types";
 
 import {
@@ -29,6 +32,8 @@ import {
   invokeFetchRemoteModels,
   invokeSyncMcp,
   invokeSyncSkills,
+  invokeListPlugins,
+  invokeSyncPlugins,
 } from "./claude-env/api";
 import { invokeList as invokeProviderList } from "./ai-providers/api";
 import { fetchRouteAggregationProvider } from "./route-aggregation/virtual-provider";
@@ -43,6 +48,7 @@ import {
   FileJson,
   Folder,
   FolderOpen,
+  Package,
   Pencil,
   Radar,
   Sparkles,
@@ -78,6 +84,8 @@ const IconEyeOff = () => <EyeOff size={16} strokeWidth={1.8} />;
 const IconSyncSkills = () => <Sparkles size={16} strokeWidth={1.8} />;
 
 const IconSyncMcp = () => <Blocks size={16} strokeWidth={1.8} />;
+
+const IconSyncPlugins = () => <Package size={16} strokeWidth={1.8} />;
 
 const IconEmpty = () => <Folder size={40} strokeWidth={1.5} />;
 
@@ -234,6 +242,134 @@ function namesSummary(
   return `${label}：${list.join("、")} 等 ${count ?? list.length} 个`;
 }
 
+/* ===== 插件明细 / 同步结果 ===== */
+
+/** 插件明细面板的三种状态；明细按环境懒加载，展开才读。 */
+type PluginPanelState =
+  | { status: "loading" }
+  | { status: "error"; message: string }
+  | { status: "ready"; plugins: ClaudeEnvPlugin[] };
+
+/** 四类结果的展示顺序与文案；后端 status 是固定枚举字符串。 */
+const PLUGIN_SYNC_SECTIONS: Array<{ status: ClaudeEnvPluginSyncStatus; label: string }> = [
+  { status: "installed", label: "成功" },
+  { status: "already", label: "已存在" },
+  { status: "skipped", label: "跳过" },
+  { status: "failed", label: "失败" },
+];
+
+function PluginDetailPanel({ envId, state }: { envId: string; state: PluginPanelState }) {
+  if (state.status === "loading") {
+    return (
+      <div className="claude-env-meta" data-testid={`claude-env-plugin-loading-${envId}`}>
+        正在读取插件明细…
+      </div>
+    );
+  }
+  if (state.status === "error") {
+    return (
+      <div className="claude-env-meta" data-testid={`claude-env-plugin-error-${envId}`}>
+        读取插件明细失败：{state.message}
+      </div>
+    );
+  }
+  if (state.plugins.length === 0) {
+    return (
+      <div className="claude-env-meta" data-testid={`claude-env-plugin-empty-${envId}`}>
+        该环境没有已安装的插件
+      </div>
+    );
+  }
+  return (
+    <div data-testid={`claude-env-plugin-list-${envId}`}>
+      {state.plugins.map((plugin) => (
+        <div className="claude-env-meta" key={plugin.id} data-testid="claude-env-plugin-row">
+          <code>{plugin.id}</code>
+          {" · 名称 "}
+          <code>{plugin.name || "未知"}</code>
+          {" · marketplace "}
+          <code>{plugin.marketplace || "未知"}</code>
+          {" · 版本 "}
+          <code>{plugin.version || "未知"}</code>
+          {" · scope "}
+          <code>{plugin.scope || "未知"}</code>
+          {" · "}
+          {plugin.enabled ? "已启用" : "未启用"}
+          {!plugin.installPathExists && (
+            <>
+              {" "}
+              <span
+                className="claude-env-badge warn"
+                data-testid="claude-env-plugin-flag-missing-file"
+              >
+                记录无文件
+              </span>
+            </>
+          )}
+          {!plugin.installPathInsideEnv && plugin.installPath && (
+            <>
+              {" "}
+              <span
+                className="claude-env-badge warn"
+                data-testid="claude-env-plugin-flag-other-env"
+              >
+                指向其他环境
+              </span>
+            </>
+          )}
+          <div className="claude-env-meta-dim">
+            安装路径：<code>{formatDisplayPath(plugin.installPath) || "（记录里没有路径）"}</code>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function PluginSyncResultPanel({ result }: { result: ClaudeEnvPluginSyncResult }) {
+  return (
+    <div className="claude-env-notes" data-testid="claude-env-plugin-sync-result">
+      <div>同步结果：{result.message}</div>
+      {PLUGIN_SYNC_SECTIONS.map((section) => {
+        const items = result.results.filter((item) => item.status === section.status);
+        return (
+          <div
+            key={section.status}
+            data-testid={`claude-env-plugin-sync-section-${section.status}`}
+          >
+            <div>
+              {section.label}（{items.length}）
+            </div>
+            {items.map((item) => (
+              <div
+                key={`${section.status}:${item.pluginId}`}
+                data-testid={`claude-env-plugin-sync-item-${section.status}`}
+              >
+                <code>{item.pluginId}</code>
+                {"："}
+                {item.message || "（无原因）"}
+                {item.failureCode && (
+                  <>
+                    {" · 失败码 "}
+                    <code>{item.failureCode}</code>
+                  </>
+                )}
+              </div>
+            ))}
+          </div>
+        );
+      })}
+      {result.notices.length > 0 && (
+        <div data-testid="claude-env-plugin-sync-notices">
+          {result.notices.map((notice, index) => (
+            <div key={`${index}:${notice}`}>{notice}</div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /* ===== Component ===== */
 
 export default function ClaudeEnv() {
@@ -242,6 +378,18 @@ export default function ClaudeEnv() {
   const [loaded, setLoaded] = useState(false);
   const [statusMsg, setStatusMsg] = useStatusMessage();
   const [busy, setBusy] = useState(false);
+
+  // 插件：明细按环境懒加载；同步结果与失败原因按环境留存（toast 会自动消失，不能只靠它）。
+  const [pluginPanels, setPluginPanels] = useState<Record<string, PluginPanelState>>({});
+  const [pluginSyncResults, setPluginSyncResults] = useState<
+    Record<string, ClaudeEnvPluginSyncResult>
+  >({});
+  const [pluginSyncErrors, setPluginSyncErrors] = useState<Record<string, string>>({});
+  const [pluginSyncingIds, setPluginSyncingIds] = useState<Record<string, boolean>>({});
+  // 同步中的环境集合用 ref 判重：按钮不能做成禁用态，闭包里的 state 会滞后于点击。
+  const pluginSyncingRef = useRef<Set<string>>(new Set());
+  // 每个环境一个请求序号：收起/重新展开后，在途的旧结果不得写回面板。
+  const pluginDetailTokenRef = useRef<Record<string, number>>({});
 
   // Clone modal
   const [showClone, setShowClone] = useState(false);
@@ -1015,6 +1163,84 @@ export default function ClaudeEnv() {
     [refresh],
   );
 
+  const loadPluginDetails = useCallback(async (env: ClaudeEnvironment) => {
+    const token = (pluginDetailTokenRef.current[env.id] ?? 0) + 1;
+    pluginDetailTokenRef.current[env.id] = token;
+    setPluginPanels((prev) => ({ ...prev, [env.id]: { status: "loading" } }));
+    try {
+      const result = await invokeListPlugins(env.id);
+      if (pluginDetailTokenRef.current[env.id] !== token) return;
+      setPluginPanels((prev) => ({
+        ...prev,
+        [env.id]: { status: "ready", plugins: result.plugins ?? [] },
+      }));
+    } catch (err) {
+      if (pluginDetailTokenRef.current[env.id] !== token) return;
+      setPluginPanels((prev) => ({
+        ...prev,
+        [env.id]: {
+          status: "error",
+          message: err instanceof Error ? err.message : String(err),
+        },
+      }));
+    }
+  }, []);
+
+  const togglePluginPanel = useCallback(
+    (env: ClaudeEnvironment) => {
+      if (pluginPanels[env.id]) {
+        pluginDetailTokenRef.current[env.id] = (pluginDetailTokenRef.current[env.id] ?? 0) + 1;
+        setPluginPanels((prev) => {
+          const next = { ...prev };
+          delete next[env.id];
+          return next;
+        });
+        return;
+      }
+      void loadPluginDetails(env);
+    },
+    [pluginPanels, loadPluginDetails],
+  );
+
+  const handleSyncPlugins = useCallback(
+    async (env: ClaudeEnvironment) => {
+      // 入口不做禁用态（规格要求每个自定义环境都有可用入口），只用这个守卫挡同一环境的重复点击。
+      if (pluginSyncingRef.current.has(env.id)) return;
+      pluginSyncingRef.current.add(env.id);
+      setPluginSyncingIds((prev) => ({ ...prev, [env.id]: true }));
+      setPluginSyncErrors((prev) => {
+        const next = { ...prev };
+        delete next[env.id];
+        return next;
+      });
+      setPluginSyncResults((prev) => {
+        const next = { ...prev };
+        delete next[env.id];
+        return next;
+      });
+      try {
+        const result = await invokeSyncPlugins(env.id);
+        setPluginSyncResults((prev) => ({ ...prev, [env.id]: result }));
+        setStatusMsg(result.message);
+        await refresh();
+        // 同步后计数与明细都会变，展开着的面板要重读。
+        if (pluginPanels[env.id]) await loadPluginDetails(env);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        setPluginSyncErrors((prev) => ({ ...prev, [env.id]: message }));
+        setStatusMsg(`同步插件失败：${message}`);
+      } finally {
+        pluginSyncingRef.current.delete(env.id);
+        setPluginSyncingIds((prev) => {
+          const next = { ...prev };
+          delete next[env.id];
+          return next;
+        });
+      }
+    },
+    [pluginPanels, refresh, loadPluginDetails],
+  );
+
   const copyPreview = useCallback(async () => {
     const text = shell?.preview || "";
     if (!text) return;
@@ -1149,14 +1375,57 @@ export default function ClaudeEnv() {
                   <div className="claude-env-meta">
                     {namesSummary("skills", env.skillNames, env.skillCount)}
                   </div>
+                  <div
+                    className="claude-env-meta"
+                    data-testid={`claude-env-plugin-count-${env.id}`}
+                  >
+                    插件：已装 {env.pluginCount} / 已启用 {env.enabledPluginCount}
+                    <button
+                      type="button"
+                      className="claude-env-badge"
+                      style={{ marginLeft: 8, cursor: "pointer" }}
+                      data-testid={`claude-env-plugin-toggle-${env.id}`}
+                      aria-expanded={Boolean(pluginPanels[env.id])}
+                      onClick={() => togglePluginPanel(env)}
+                    >
+                      {pluginPanels[env.id] ? "收起插件明细" : "插件明细"}
+                    </button>
+                  </div>
                   {env.model && (
                     <div className="claude-env-meta">
                       模型：<code>{env.model}</code>
                     </div>
                   )}
                   {env.notes ? <div className="claude-env-notes">{env.notes}</div> : null}
+                  {pluginPanels[env.id] && (
+                    <PluginDetailPanel envId={env.id} state={pluginPanels[env.id]} />
+                  )}
+                  {pluginSyncResults[env.id] && (
+                    <PluginSyncResultPanel result={pluginSyncResults[env.id]} />
+                  )}
+                  {pluginSyncErrors[env.id] && (
+                    <div
+                      className="claude-env-notes"
+                      data-testid={`claude-env-plugin-sync-error-${env.id}`}
+                    >
+                      同步插件失败：{pluginSyncErrors[env.id]}
+                    </div>
+                  )}
                 </div>
                 <div className="claude-env-actions">
+                  {!env.isDefault && (
+                    <button
+                      type="button"
+                      className={`claude-env-action-btn ${
+                        pluginSyncingIds[env.id] ? "sniffing" : ""
+                      }`}
+                      data-tooltip="从主环境同步插件"
+                      data-testid={`claude-env-plugin-sync-${env.id}`}
+                      onClick={() => void handleSyncPlugins(env)}
+                    >
+                      <IconSyncPlugins />
+                    </button>
+                  )}
                   {!env.isDefault && (
                     <button
                       type="button"

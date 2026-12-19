@@ -2438,6 +2438,7 @@ dependencies = [
  "hkdf",
  "hyper",
  "json5",
+ "libc",
  "objc",
  "quick-xml",
  "rand 0.8.7",

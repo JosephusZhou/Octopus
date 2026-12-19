@@ -1178,6 +1178,56 @@ pub fn junction_dir(source: &Path, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// 只删除目录链接本身，绝不碰它指向的任何内容。
+///
+/// 返回 `Ok(true)` 表示确实删掉了一个链接；目标不存在或本来就是真实目录 / 文件时返回
+/// `Ok(false)`，不做任何事——真实目录必须原样保留。
+///
+/// 绝不能改用递归删除目录的 API：它会顺着链接把被指向目录（可能是主环境）的内容一起删掉。
+/// 删除前用 `symlink_metadata` 确认目标确实是链接，Unix 上符号链接用 `remove_file` 删；
+/// Windows 上 junction 只能被 `RemoveDirectoryW` 删掉（见 [`junction_dir`] 的实测说明），
+/// 目录符号链接同理，所以先试 `remove_dir` 再退回 `remove_file`。
+pub fn remove_dir_link(path: &Path) -> Result<bool, String> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("读取链接信息失败 {}: {e}", path.display())),
+    };
+    if !meta.file_type().is_symlink() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        fs::remove_file(path).map_err(|e| format!("删除目录链接失败 {}: {e}", path.display()))?;
+    }
+    #[cfg(windows)]
+    {
+        fs::remove_dir(path)
+            .or_else(|_| fs::remove_file(path))
+            .map_err(|e| format!("删除目录链接失败 {}: {e}", path.display()))?;
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        return Err("当前平台不支持删除目录链接".into());
+    }
+    if fs::symlink_metadata(path).is_ok() {
+        return Err(format!("目录链接删除后仍然存在: {}", path.display()));
+    }
+    Ok(true)
+}
+
+/// 启动外部可执行文件用的「程序 + 前置参数」。
+///
+/// Windows 上**不要**自己包 `cmd.exe /C`：std 的 `Command::new` 指向 `.bat` / `.cmd` 时，
+/// `CreateProcessW` 会自动转成 `cmd.exe /c`，并且 std 会按 cmd.exe 规则转义参数
+/// （CVE-2024-24576 之后；转义不了的参数会在 spawn 时报错）。一旦把程序换成 `cmd.exe`，
+/// 这套保护就不生效，参数会被 cmd 二次解析拆坏（claude 路径带空格 + 本地 marketplace 路径
+/// 带空格，或路径本身含 `&`）。所以一律原样返回可执行文件本身。
+pub fn process_launch_target(exe: &Path) -> (PathBuf, Vec<std::ffi::OsString>) {
+    (exe.to_path_buf(), Vec::new())
+}
+
 /// Recursive directory copy (files + dirs only; skips symlink entries).
 pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     if !src.is_dir() {
@@ -1874,5 +1924,79 @@ mod tests {
             "/usr/local/bin/myagent"
         );
         assert_eq!(strip_trailing_slash(""), "");
+    }
+
+    #[test]
+    fn remove_dir_link_keeps_linked_content() {
+        let base =
+            std::env::temp_dir().join(format!("octopus-remove-dir-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let main_plugins = base.join("main/plugins");
+        fs::create_dir_all(&main_plugins).unwrap();
+        fs::write(main_plugins.join("SENTINEL"), b"sentinel").unwrap();
+        let env = base.join("env");
+        fs::create_dir_all(&env).unwrap();
+        let link = env.join("plugins");
+        symlink_dir(&main_plugins, &link).unwrap();
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        assert!(remove_dir_link(&link).unwrap());
+        assert!(fs::symlink_metadata(&link).is_err(), "链接本身应被删除");
+        assert_eq!(
+            fs::read(main_plugins.join("SENTINEL")).unwrap(),
+            b"sentinel",
+            "解除链接不得删掉被指向目录里的内容"
+        );
+
+        // 编排随后在原位置建立目标环境自己的独立目录
+        fs::create_dir_all(&link).unwrap();
+        let meta = fs::symlink_metadata(&link).unwrap();
+        assert!(!meta.file_type().is_symlink());
+        assert!(meta.file_type().is_dir());
+        assert!(fs::read_dir(&link).unwrap().next().is_none());
+        assert_eq!(
+            fs::read(main_plugins.join("SENTINEL")).unwrap(),
+            b"sentinel"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remove_dir_link_leaves_real_dir_untouched() {
+        let base =
+            std::env::temp_dir().join(format!("octopus-remove-real-dir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let real = base.join("plugins");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join("KEEP"), b"keep").unwrap();
+
+        assert!(
+            !remove_dir_link(&real).unwrap(),
+            "真实目录不能被当成链接删掉"
+        );
+        assert_eq!(fs::read(real.join("KEEP")).unwrap(), b"keep");
+        assert!(!remove_dir_link(&base.join("missing")).unwrap());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn process_launch_target_keeps_real_executables() {
+        let (program, prefix) = process_launch_target(Path::new("/usr/local/bin/claude"));
+        assert_eq!(program, PathBuf::from("/usr/local/bin/claude"));
+        assert!(prefix.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_launch_target_keeps_batch_files_unwrapped() {
+        // 不再包 cmd.exe /C：包了会绕开 std 的批处理转义（CVE-2024-24576）。
+        let (program, prefix) = process_launch_target(Path::new("C:\\npm\\claude.CMD"));
+        assert_eq!(program, PathBuf::from("C:\\npm\\claude.CMD"));
+        assert!(prefix.is_empty());
     }
 }

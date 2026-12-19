@@ -6,6 +6,8 @@ import type {
   ClaudeEnvActionResult,
   ClaudeEnvShellStatus,
   ClaudeEnvMcpSyncResult,
+  ClaudeEnvPluginsResult,
+  ClaudeEnvPluginSyncResult,
 } from "./types";
 
 export async function invokeList(): Promise<ClaudeEnvironment[]> {
@@ -134,6 +136,18 @@ export async function invokeFetchRemoteModels(baseUrl: string, apiKey?: string):
 export async function invokeSyncMcp(id: string): Promise<ClaudeEnvMcpSyncResult> {
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke("sync_claude_env_mcp", { id }) as Promise<ClaudeEnvMcpSyncResult>;
+}
+
+/** 读某环境的插件明细（只读：后端直读状态文件，不起进程、不写任何文件）。 */
+export async function invokeListPlugins(id: string): Promise<ClaudeEnvPluginsResult> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke("list_claude_env_plugins", { id }) as Promise<ClaudeEnvPluginsResult>;
+}
+
+/** 把主环境插件同步到自定义环境（默认环境后端直接拒绝）。 */
+export async function invokeSyncPlugins(id: string): Promise<ClaudeEnvPluginSyncResult> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke("sync_claude_env_plugins", { id }) as Promise<ClaudeEnvPluginSyncResult>;
 }
 
 export async function invokeSyncSkills(
